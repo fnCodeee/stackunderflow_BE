@@ -14,6 +14,7 @@ declare(strict_types=1);
 
 require_once BASE_PATH . '/config/database.php';
 require_once BASE_PATH . '/models/CircleModel.php';
+require_once BASE_PATH . '/models/ZoneModel.php';
 require_once BASE_PATH . '/models/ProfileModel.php';
 require_once BASE_PATH . '/models/SkillModel.php';
 
@@ -145,11 +146,16 @@ class CollabModel
             }
 
             // 4. Auto-create Circle yang terhubung dengan collaboration ini
-            CircleModel::create([
+            $circle = CircleModel::create([
                 'collaboration_id' => $id,
                 'title' => $title,
                 'photo_profile_url' => $circlePhoto,
             ], $pdo);
+
+            // 5. Auto-create dua Zone default (announcements + general)
+            //    dalam transaksi yang sama, agar tidak ada Circle tanpa Zone.
+            //    Idempotent: tidak membuat duplikat (UNIQUE circle_id+title).
+            ZoneModel::ensureDefaultZones($circle['id'], $pdo);
 
             // Commit seluruh transaksi jika semua tahapan berhasil
             $pdo->commit();

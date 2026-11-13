@@ -19,6 +19,7 @@ require_once BASE_PATH . '/controllers/ProfileController.php';
 require_once BASE_PATH . '/controllers/PostController.php';
 require_once BASE_PATH . '/controllers/CollabController.php';
 require_once BASE_PATH . '/controllers/SkillController.php';
+require_once BASE_PATH . '/controllers/CircleController.php';
 
 // ── Health Check: GET / ───────────────────────────────────────────────────────
 $router->get('/', function (array $params): void {
@@ -94,6 +95,21 @@ $router->put('/api/collab/:id', [AuthMiddleware::class, 'handle'], [CollabContro
 
 // Phase 4F: Delete Collaboration (auth required — sesuai Express baseline)
 $router->delete('/api/collab/:id', [AuthMiddleware::class, 'handle'], [CollabController::class, 'deleteCollab']);
+
+// ── CIRCLE MODULE ─────────────────────────────────────────────────────────────
+// Phase 5A: Circle & Zone Foundation
+// Endpoint standar (menggunakan circle ID):
+$router->get('/api/circles', [AuthMiddleware::class, 'handle'], [CircleController::class, 'index']);
+$router->get('/api/circles/:circleId', [AuthMiddleware::class, 'handle'], [CircleController::class, 'showDetail']);
+$router->get('/api/circles/:circleId/zones', [AuthMiddleware::class, 'handle'], [CircleController::class, 'zones']);
+$router->get('/api/circles/:circleId/zones/:zoneId', [AuthMiddleware::class, 'handle'], [CircleController::class, 'showZone']);
+$router->get('/api/circles/:circleId/zones/:zoneId/messages', [AuthMiddleware::class, 'handle'], [CircleController::class, 'messages']);
+
+// Alias lama (compatibilitas sementara; business logic sama, tanpa duplikasi):
+//   GET /api/circle                      → daftar circle user login
+//   GET /api/collaborations/:id/circle   → detail circle per collaboration ID
+$router->get('/api/circle', [AuthMiddleware::class, 'handle'], [CircleController::class, 'index']);
+$router->get('/api/collaborations/:id/circle', [AuthMiddleware::class, 'handle'], [CircleController::class, 'showDetailByCollaboration']);
 
 // ── SKILLS MODULE ─────────────────────────────────────────────────────────────
 // GET /api/skills: skill system + private skill milik user yang sedang login

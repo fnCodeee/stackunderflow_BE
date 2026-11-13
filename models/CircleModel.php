@@ -17,6 +17,114 @@ require_once BASE_PATH . '/config/database.php';
 class CircleModel
 {
     /**
+     * Daftar circle yang dapat diakses user login:
+     *   - owner (circle milik collaboration yang di-ownernya), atau
+     *   - anggota diterima (ada baris di user_collaboration).
+     *
+     * Applicant pending/rejected TIDAK termasuk. Hasil di-orderBy terbaru.
+     *
+     * @param  string $userId
+     * @param  PDO|null $pdo
+     * @return array<int, array<string, mixed>>
+     */
+    public static function listAccessibleForUser(string $userId, ?PDO $pdo = null): array
+    {
+        $db = $pdo ?? getDB();
+        $sql = "
+            SELECT
+                ci.id               AS circle_id,
+                ci.collaboration_id AS collaboration_id,
+                ci.title            AS circle_title,
+                ci.photo_profile_url,
+                ci.timestamp,
+                c.user_id           AS owner_id,
+                c.status            AS collab_status
+            FROM circle ci
+            JOIN collaborations c ON c.id = ci.collaboration_id
+            WHERE
+                c.user_id = :uid
+                OR EXISTS (
+                    SELECT 1 FROM user_collaboration uc
+                    WHERE uc.collaboration_id = ci.collaboration_id
+                      AND uc.user_id = :uid2
+                )
+            ORDER BY ci.timestamp DESC
+        ";
+        $stmt = $db->prepare($sql);
+        $stmt->execute([':uid' => $userId, ':uid2' => $userId]);
+
+        return $stmt->fetchAll();
+    }
+
+    /**
+     * Cek apakah user boleh mengakses circle dengan collaboration_id tertentu:
+     * owner collaboration ATAU anggota diterima (user_collaboration).
+     *
+     * @param  string $collabId
+     * @param  string $userId
+     * @param  PDO|null $pdo
+     * @return bool
+     */
+    public static function userHasCircleAccess(string $collabId, string $userId, ?PDO $pdo = null): bool
+    {
+        $db = $pdo ?? getDB();
+        $stmt = $db->prepare(
+            "SELECT 1 FROM collaborations c
+             WHERE c.id = :collab_id
+             AND (c.user_id = :uid
+                  OR EXISTS (
+                      SELECT 1 FROM user_collaboration uc
+                      WHERE uc.collaboration_id = c.id AND uc.user_id = :uid2
+                  ))
+             LIMIT 1"
+        );
+        $stmt->execute([':collab_id' => $collabId, ':uid' => $userId, ':uid2' => $userId]);
+
+        return (bool)$stmt->fetch();
+    }
+
+    /**
+     * Ambil collaboration terkait sebuah circle.
+     *
+     * @param  string $collabId
+     * @param  PDO|null $pdo
+     * @return array<string, mixed>|null
+     */
+    public static function collaborationById(string $collabId, ?PDO $pdo = null): ?array
+    {
+        $db = $pdo ?? getDB();
+        $stmt = $db->prepare("SELECT * FROM collaborations WHERE id = :id LIMIT 1");
+        $stmt->execute([':id' => $collabId]);
+        $row = $stmt->fetch();
+
+        return $row ?: null;
+    }
+
+    /**
+     * Anggota resmi sebuah collaboration (user_collaboration), lengkap dengan
+     * username + avatar, diurutkan owner dulu.
+     *
+     * @param  string $collabId
+     * @param  PDO|null $pdo
+     * @return array<int, array<string, mixed>>
+     */
+    public static function membersForCollaboration(string $collabId, ?PDO $pdo = null): array
+    {
+        $db = $pdo ?? getDB();
+        $stmt = $db->prepare(
+            "SELECT uc.user_id AS user_id, u.username AS username, pr.photo_profile_url AS photo
+             FROM user_collaboration uc
+             LEFT JOIN users u ON u.id = uc.user_id
+             LEFT JOIN profiles pr ON pr.user_id = uc.user_id
+             WHERE uc.collaboration_id = :collab_id
+             ORDER BY uc.created_at ASC"
+        );
+        $stmt->execute([':collab_id' => $collabId]);
+
+        return $stmt->fetchAll();
+    }
+
+    /**
      * Membuat record circle baru.
      *
      * @param  array{
