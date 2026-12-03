@@ -14,9 +14,6 @@
  *    bisa menggeser task orang lain.
  *  - PM juga boleh membuat task untuk orang lain dan mengganti
  *    assignee. Menghapus task: hanya pembuatnya atau owner (PM tidak).
- *  - Relasi follower: menggeser task menggeser semua follower-nya
- *    sejauh delta yang sama; follower yang digeser manual jaraknya
- *    ke leader berubah, rantainya tetap tersambung.
  *  - Judul task TIDAK masuk antrian moderasi AI (mengikuti perlakuan
  *    pesan zone Circle: konten internal tim, bukan konten publik).
  *
@@ -223,16 +220,6 @@ class PlannerController
             $blocksJson = self::validBlocks($body['blocks'] ?? null);
             $pencilled = !empty($body['pencilled']);
 
-            $followsId = self::nullableId($body['followsTaskId'] ?? null);
-            $gap = null;
-            if ($followsId !== null) {
-                $leader = PlannerModel::findTask($followsId);
-                if ($leader === null || (string) $leader['collab_id'] !== $collabId) {
-                    Response::json(null, 400, 'The followed task is not in this planner', false);
-                }
-                $gap = PlannerModel::computeGap($dueDate, $leader['due_date'] ?? null);
-            }
-
             $task = PlannerModel::createTask([
                 'collab_id' => $collabId,
                 'section_id' => $sectionId,
@@ -244,8 +231,6 @@ class PlannerController
                 'icon' => $icon,
                 'blocks_json' => $blocksJson,
                 'pencilled' => $pencilled ? 1 : 0,
-                'follows_task_id' => $followsId,
-                'gap_days' => $gap,
             ]);
             $presented = self::presentTask($task);
             self::publishTask($access, $presented);
@@ -350,36 +335,12 @@ class PlannerController
                 $task = PlannerModel::findTask($taskId) ?? $task;
             }
 
-            // Relasi follower diganti sebelum tanggal digeser, supaya
-            // gap dihitung dari leader yang baru.
-            if (array_key_exists('followsTaskId', $body)) {
-                if (!$canMove) {
-                    Response::json(null, 403, 'Only the assignee, the owner, or a PM can change task relations', false);
-                }
-                $followsId = self::nullableId($body['followsTaskId']);
-                if ($followsId !== null) {
-                    if ($followsId === $taskId) {
-                        Response::json(null, 400, 'A task cannot follow itself', false);
-                    }
-                    $leader = PlannerModel::findTask($followsId);
-                    if ($leader === null || (string) $leader['collab_id'] !== $collabId) {
-                        Response::json(null, 400, 'The followed task is not in this planner', false);
-                    }
-                    if (PlannerModel::wouldCycle($taskId, $followsId)) {
-                        Response::json(null, 400, 'That relation would create a loop', false);
-                    }
-                }
-                $fields['follows_task_id'] = $followsId;
-            }
-
             if ($fields !== []) {
                 PlannerModel::updateFields($taskId, $fields);
                 $task = PlannerModel::findTask($taskId) ?? $task;
             }
 
-            // Geser tanggal: inti mekanik planner. Delta yang sama
-            // diturunkan ke semua follower (rantai), jarak tetap.
-            $shiftedIds = [];
+            // Geser tanggal: hanya task ini yang pindah tanggal.
             if (array_key_exists('dueDate', $body)) {
                 if (!$canMove) {
                     Response::json(null, 403, 'Only the assignee, the owner, or a PM can reschedule this task', false);
@@ -390,20 +351,6 @@ class PlannerController
                     PlannerModel::setDueDate($taskId, $newDue);
                     if ($newDue === null) {
                         PlannerModel::setStartDate($taskId, null);
-                    }
-                    if ($newDue !== null && $oldDue !== null) {
-                        $delta = PlannerModel::computeGap($newDue, $oldDue) ?? 0;
-                        $shiftedIds = PlannerModel::shiftWithFollowers($taskId, $delta);
-                        foreach ($shiftedIds as $shiftedId) {
-                            $shiftedRow = PlannerModel::findTask($shiftedId);
-                            if ($shiftedRow !== null && ($shiftedRow['follows_task_id'] ?? null) !== null) {
-                                $leaderRow = PlannerModel::findTask((string) $shiftedRow['follows_task_id']);
-                                PlannerModel::setGapDays(
-                                    $shiftedId,
-                                    PlannerModel::computeGap($shiftedRow['due_date'] ?? null, $leaderRow['due_date'] ?? null)
-                                );
-                            }
-                        }
                     }
                     $task = PlannerModel::findTask($taskId) ?? $task;
                 }
@@ -427,26 +374,9 @@ class PlannerController
                 $task = PlannerModel::findTask($taskId) ?? $task;
             }
 
-            // Gap task ini sendiri dihitung ulang dari leader-nya yang
-            // sekarang (setelah relasi/tanggal berubah).
-            if (($task['follows_task_id'] ?? null) !== null) {
-                $leaderRow = PlannerModel::findTask((string) $task['follows_task_id']);
-                $gap = PlannerModel::computeGap($task['due_date'] ?? null, $leaderRow['due_date'] ?? null);
-                if ($gap !== ($task['gap_days'] !== null ? (int) $task['gap_days'] : null)) {
-                    PlannerModel::setGapDays($taskId, $gap);
-                    $task = PlannerModel::findTask($taskId) ?? $task;
-                }
-            }
-
             $presented = self::presentTask($task);
             self::publishTask($access, $presented);
-            foreach ($shiftedIds as $shiftedId) {
-                $shiftedRow = PlannerModel::findTask($shiftedId);
-                if ($shiftedRow !== null) {
-                    self::publishTask($access, self::presentTask($shiftedRow));
-                }
-            }
-            Response::json(['task' => $presented, 'shiftedTaskIds' => $shiftedIds], 200, 'Task updated');
+            Response::json($presented, 200, 'Task updated');
         } catch (Throwable) {
             Response::json(null, 500, 'Internal server error', false);
         }
@@ -793,11 +723,6 @@ class PlannerController
             'icon' => $row['icon'] ?? null,
             'blocks' => self::decodeBlocks($row['blocks_json'] ?? null),
             'pencilled' => (int) ($row['pencilled'] ?? 0) === 1,
-            'follows' => ($row['follows_task_id'] ?? null) !== null ? [
-                'id' => (string) $row['follows_task_id'],
-                'title' => (string) ($row['follows_title'] ?? ''),
-            ] : null,
-            'gapDays' => ($row['gap_days'] ?? null) !== null ? (int) $row['gap_days'] : null,
             'done' => ($row['done_at'] ?? null) !== null,
             'doneAt' => $row['done_at'] ?? null,
             'createdAt' => $row['timestamp'] ?? null,

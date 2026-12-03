@@ -10,12 +10,7 @@
  * tanpa Circle tetap bisa punya planner. Tabel:
  *   - collab_planner_sections : pengelompokan task di dalam planner
  *   - collab_planner_roles    : role tambahan (Fase 1 cuma 'pm')
- *   - collab_tasks            : task per hari + relasi follower
- *
- * Relasi follower: task B mengikuti task A (follows_task_id = A).
- * Menggeser A sejauh N hari menggeser seluruh rantai follower-nya
- * sejauh N hari juga (jarak antar task tidak berubah). gap_days
- * menyimpan jarak B dari A; dihitung ulang saat B digeser manual.
+ *   - collab_tasks            : task per hari
  * ─────────────────────────────────────────────────────────────────────────────
  */
 
@@ -203,13 +198,11 @@ class PlannerModel
         $stmt = $db->prepare("
             SELECT t.*,
                    au.username AS assignee_username, ap.full_name AS assignee_name, ap.photo_profile_url AS assignee_photo,
-                   cu.username AS creator_username,
-                   lt.title AS follows_title
+                   cu.username AS creator_username
             FROM collab_tasks t
             LEFT JOIN users au ON au.id = t.assignee_id
             LEFT JOIN profiles ap ON ap.user_id = t.assignee_id
             LEFT JOIN users cu ON cu.id = t.created_by
-            LEFT JOIN collab_tasks lt ON lt.id = t.follows_task_id
             WHERE t.collab_id = :cid AND t.deleted_at IS NULL
             ORDER BY (t.done_at IS NOT NULL) ASC, t.due_date IS NULL ASC, t.due_date ASC, t.position ASC, t.timestamp ASC
         ");
@@ -223,13 +216,11 @@ class PlannerModel
         $stmt = $db->prepare("
             SELECT t.*,
                    au.username AS assignee_username, ap.full_name AS assignee_name, ap.photo_profile_url AS assignee_photo,
-                   cu.username AS creator_username,
-                   lt.title AS follows_title
+                   cu.username AS creator_username
             FROM collab_tasks t
             LEFT JOIN users au ON au.id = t.assignee_id
             LEFT JOIN profiles ap ON ap.user_id = t.assignee_id
             LEFT JOIN users cu ON cu.id = t.created_by
-            LEFT JOIN collab_tasks lt ON lt.id = t.follows_task_id
             WHERE t.id = :id AND t.deleted_at IS NULL
             LIMIT 1
         ");
@@ -241,15 +232,15 @@ class PlannerModel
     /**
      * @param array{collab_id: string, section_id: ?string, title: string, assignee_id: ?string,
      *              created_by: string, due_date: ?string, start_date: ?string, icon: ?string,
-     *              blocks_json: ?string, pencilled: int, follows_task_id: ?string, gap_days: ?int} $data
+     *              blocks_json: ?string, pencilled: int} $data
      */
     public static function createTask(array $data): array
     {
         $db = getDB();
         $id = self::uuid();
         $stmt = $db->prepare("
-            INSERT INTO collab_tasks (id, collab_id, section_id, title, assignee_id, created_by, due_date, start_date, icon, blocks_json, pencilled, follows_task_id, gap_days, position, timestamp)
-            VALUES (:id, :cid, :sid, :title, :assignee, :creator, :due, :start, :icon, :blocks, :pencilled, :follows, :gap, 0, NOW())
+            INSERT INTO collab_tasks (id, collab_id, section_id, title, assignee_id, created_by, due_date, start_date, icon, blocks_json, pencilled, position, timestamp)
+            VALUES (:id, :cid, :sid, :title, :assignee, :creator, :due, :start, :icon, :blocks, :pencilled, 0, NOW())
         ");
         $stmt->execute([
             ':id' => $id,
@@ -263,19 +254,17 @@ class PlannerModel
             ':icon' => $data['icon'] ?? null,
             ':blocks' => $data['blocks_json'] ?? null,
             ':pencilled' => $data['pencilled'] ?? 0,
-            ':follows' => $data['follows_task_id'],
-            ':gap' => $data['gap_days'],
         ]);
         return self::findTask($id) ?? ['id' => $id];
     }
 
-    /** Update kolom-kolom biasa (bukan due_date — itu lewat jalur cascade). */
+    /** Update kolom-kolom biasa (bukan due_date — itu lewat setDueDate). */
     public static function updateFields(string $taskId, array $fields): void
     {
         if ($fields === []) {
             return;
         }
-        $allowed = ['title', 'section_id', 'assignee_id', 'follows_task_id', 'gap_days', 'done_at', 'done_by', 'start_date', 'icon', 'blocks_json', 'pencilled', 'position'];
+        $allowed = ['title', 'section_id', 'assignee_id', 'done_at', 'done_by', 'start_date', 'icon', 'blocks_json', 'pencilled', 'position'];
         $sets = [];
         $params = [':id' => $taskId];
         foreach ($fields as $key => $value) {
@@ -308,13 +297,6 @@ class PlannerModel
         $stmt->execute([':start' => $startDate, ':id' => $taskId]);
     }
 
-    public static function setGapDays(string $taskId, ?int $gapDays): void
-    {
-        $db = getDB();
-        $stmt = $db->prepare("UPDATE collab_tasks SET gap_days = :gap WHERE id = :id");
-        $stmt->execute([':gap' => $gapDays, ':id' => $taskId]);
-    }
-
     /** Tandai selesai / batal selesai. Waktu pakai NOW() dari MySQL (WIB). */
     public static function setDone(string $taskId, string $userId, bool $done): void
     {
@@ -335,75 +317,6 @@ class PlannerModel
         $stmt->execute([':id' => $taskId]);
     }
 
-    // ── Relasi follower ───────────────────────────────────────────────
-
-    /** @return array<int, array<string, mixed>> follower langsung dari satu task */
-    public static function followersOf(string $taskId): array
-    {
-        $db = getDB();
-        $stmt = $db->prepare("SELECT * FROM collab_tasks WHERE follows_task_id = :id AND deleted_at IS NULL");
-        $stmt->execute([':id' => $taskId]);
-        return $stmt->fetchAll();
-    }
-
-    /**
-     * Geser satu task sejauh $delta hari lalu turunkan geseran yang
-     * sama ke semua follower-nya (rekursif, anti-loop pakai visited).
-     * Task tanpa tanggal tidak ikut bergeser.
-     *
-     * @param array<string, bool> $visited
-     * @return array<int, string> id semua task yang ikut bergeser (di luar task asal)
-     */
-    public static function shiftWithFollowers(string $taskId, int $delta, array &$visited = []): array
-    {
-        if ($delta === 0 || isset($visited[$taskId])) {
-            return [];
-        }
-        $visited[$taskId] = true;
-        $shifted = [];
-        foreach (self::followersOf($taskId) as $follower) {
-            $fid = (string) $follower['id'];
-            if (($follower['due_date'] ?? null) !== null) {
-                $db = getDB();
-                $stmt = $db->prepare("UPDATE collab_tasks SET due_date = DATE_ADD(due_date, INTERVAL :delta DAY), start_date = DATE_ADD(start_date, INTERVAL :delta2 DAY), updated_at = NOW() WHERE id = :id");
-                $stmt->execute([':delta' => $delta, ':delta2' => $delta, ':id' => $fid]);
-                $shifted[] = $fid;
-            }
-            $shifted = array_merge($shifted, self::shiftWithFollowers($fid, $delta, $visited));
-        }
-        return $shifted;
-    }
-
-    /** Jarak hari task dari task yang diikuti; null bila salah satu belum bertanggal. */
-    public static function computeGap(?string $taskDue, ?string $leaderDue): ?int
-    {
-        if ($taskDue === null || $leaderDue === null) {
-            return null;
-        }
-        $a = new DateTimeImmutable($taskDue);
-        $b = new DateTimeImmutable($leaderDue);
-        return (int) $b->diff($a)->format('%r%a');
-    }
-
-    /** True bila menjadikan $leaderId sebagai leader dari $taskId membentuk lingkaran. */
-    public static function wouldCycle(string $taskId, string $leaderId): bool
-    {
-        $db = getDB();
-        $seen = [];
-        $cursor = $leaderId;
-        while ($cursor !== null && $cursor !== '') {
-            if ($cursor === $taskId || isset($seen[$cursor])) {
-                return true;
-            }
-            $seen[$cursor] = true;
-            $stmt = $db->prepare("SELECT follows_task_id FROM collab_tasks WHERE id = :id AND deleted_at IS NULL");
-            $stmt->execute([':id' => $cursor]);
-            $next = $stmt->fetchColumn();
-            $cursor = $next === false ? null : $next;
-        }
-        return false;
-    }
-
     // ── Halaman Tasks global ──────────────────────────────────────────
 
     /** @return array<int, array<string, mixed>> task yang di-assign ke user, lintas collab */
@@ -414,14 +327,12 @@ class PlannerModel
             SELECT t.*,
                    c.title AS collab_title,
                    au.username AS assignee_username, ap.full_name AS assignee_name, ap.photo_profile_url AS assignee_photo,
-                   cu.username AS creator_username,
-                   lt.title AS follows_title
+                   cu.username AS creator_username
             FROM collab_tasks t
             JOIN collaborations c ON c.id = t.collab_id AND c.deleted_at IS NULL
             LEFT JOIN users au ON au.id = t.assignee_id
             LEFT JOIN profiles ap ON ap.user_id = t.assignee_id
             LEFT JOIN users cu ON cu.id = t.created_by
-            LEFT JOIN collab_tasks lt ON lt.id = t.follows_task_id
             WHERE t.assignee_id = :uid AND t.deleted_at IS NULL
             ORDER BY (t.done_at IS NOT NULL) ASC, t.due_date IS NULL ASC, t.due_date ASC, t.timestamp ASC
         ");
