@@ -15,7 +15,7 @@
 --
 -- ISI FILE INI:
 --   - Definisi 44 tabel (persis sama dengan database live saat ini)
---   - Isi tabel schema_migrations (25 migrasi yang sudah diterapkan)
+--   - Isi tabel schema_migrations (26 migrasi yang sudah diterapkan)
 --   - 8 system skills (Coding, UI Design, Backend, Testing, DevOps,
 --     Mobile, Data, Writing) — skill bawaan aplikasi.
 --   - TIDAK ADA data user/post/konten. Database baru mulai kosong;
@@ -366,11 +366,13 @@ DROP TABLE IF EXISTS `dm_conversations`;
 CREATE TABLE `dm_conversations` (
   `id` varchar(36) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT (uuid()),
   `application_id` varchar(36) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `pair_hash` char(64) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `kind` enum('direct','application','system') COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'direct',
   `created_at` timestamp NULL DEFAULT CURRENT_TIMESTAMP,
   `updated_at` timestamp NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
   PRIMARY KEY (`id`),
-  UNIQUE KEY `uq_dm_conversations_application` (`application_id`)
+  UNIQUE KEY `uq_dm_conversations_application` (`application_id`),
+  UNIQUE KEY `uq_dm_conversations_pair_hash` (`pair_hash`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 /*!40101 SET character_set_client = @saved_cs_client */;
 DROP TABLE IF EXISTS `dm_messages`;
@@ -835,7 +837,7 @@ CREATE TABLE `zone_reads` (
 --    tidak menjalankan ulang migrasi lama di database baru ini).
 LOCK TABLES `schema_migrations` WRITE;
 /*!40000 ALTER TABLE `schema_migrations` DISABLE KEYS */;
-INSERT INTO `schema_migrations` VALUES ('20261018_create_collaboration_tables.sql','2026-11-16 12:40:35'),('20261019_create_circle_table.sql','2026-11-16 12:40:35'),('20261110_add_google_id.sql','2026-11-16 12:40:35'),('20261110_add_notifications_dm_collab_fields.sql','2026-11-16 12:40:35'),('20261110_add_soft_delete.sql','2026-11-16 12:40:35'),('20261111_add_comment_likes.sql','2026-11-16 12:40:35'),('20261111_add_post_views.sql','2026-11-16 12:40:35'),('20261111_drop_notification_body.sql','2026-11-16 12:40:35'),('20261111_drop_post_title.sql','2026-11-16 12:40:35'),('20261112_add_upload_grants.sql','2026-11-16 12:40:35'),('20261112_inbox_dm.sql','2026-11-16 12:40:35'),('20261112_seed_system_skills.sql','2026-11-16 12:40:35'),('20261113_admin_fase2.sql','2026-11-16 12:40:35'),('20261113_admin_panel.sql','2026-11-16 12:40:35'),('20261114_email_verification.sql','2026-11-16 12:40:35'),('20261114_p0_security.sql','2026-11-16 12:40:35'),('20261114_password_reset.sql','2026-11-16 12:40:35'),('20261116_inbox_state.sql','2026-11-16 12:40:35'),('20261116_notification_prefs.sql','2026-11-16 12:40:35'),('20261116_pending_registrations.sql','2026-11-16 12:40:35'),('20261116_terms_accepted.sql','2026-11-16 12:40:35'),('20261117_ai_moderation_flags.sql','2026-11-17 04:33:39'),('20261117_ai_moderation.sql','2026-11-17 04:24:26'),('20261123_collab_planner.sql','2026-11-23 23:41:01'),('20261126_planner_wiring.sql','2026-11-26 01:48:04');
+INSERT INTO `schema_migrations` VALUES ('20261018_create_collaboration_tables.sql','2026-11-16 12:40:35'),('20261019_create_circle_table.sql','2026-11-16 12:40:35'),('20261110_add_google_id.sql','2026-11-16 12:40:35'),('20261110_add_notifications_dm_collab_fields.sql','2026-11-16 12:40:35'),('20261110_add_soft_delete.sql','2026-11-16 12:40:35'),('20261111_add_comment_likes.sql','2026-11-16 12:40:35'),('20261111_add_post_views.sql','2026-11-16 12:40:35'),('20261111_drop_notification_body.sql','2026-11-16 12:40:35'),('20261111_drop_post_title.sql','2026-11-16 12:40:35'),('20261112_add_upload_grants.sql','2026-11-16 12:40:35'),('20261112_inbox_dm.sql','2026-11-16 12:40:35'),('20261112_seed_system_skills.sql','2026-11-16 12:40:35'),('20261113_admin_fase2.sql','2026-11-16 12:40:35'),('20261113_admin_panel.sql','2026-11-16 12:40:35'),('20261114_email_verification.sql','2026-11-16 12:40:35'),('20261114_p0_security.sql','2026-11-16 12:40:35'),('20261114_password_reset.sql','2026-11-16 12:40:35'),('20261116_inbox_state.sql','2026-11-16 12:40:35'),('20261116_notification_prefs.sql','2026-11-16 12:40:35'),('20261116_pending_registrations.sql','2026-11-16 12:40:35'),('20261116_terms_accepted.sql','2026-11-16 12:40:35'),('20261117_ai_moderation_flags.sql','2026-11-17 04:33:39'),('20261117_ai_moderation.sql','2026-11-17 04:24:26'),('20261123_collab_planner.sql','2026-11-23 23:41:01'),('20261126_planner_wiring.sql','2026-11-26 01:48:04'),('20261203_inbox_pair_hash.sql','2026-12-03 06:12:00');
 /*!40000 ALTER TABLE `schema_migrations` ENABLE KEYS */;
 UNLOCK TABLES;
 

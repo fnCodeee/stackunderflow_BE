@@ -197,6 +197,9 @@ $router->post('/api/collab/:id/complete', [AuthMiddleware::class, 'handle'], [Co
 $router->post('/api/collab/:id/reopen', [AuthMiddleware::class, 'handle'], [CollabController::class, 'reopenProject']);
 $router->put('/api/collab/:id/members/:userId/status', [AuthMiddleware::class, 'handle'], [CollabController::class, 'setMemberWorkStatus']);
 
+// Kick member (2026-12-03): owner mengeluarkan member + kirim pesan DM.
+$router->post('/api/collab/:id/members/:userId/kick', [AuthMiddleware::class, 'handle'], [CollabController::class, 'kickMember']);
+
 // CIRCLE MODULE (Phase 1 fondasi, keputusan 2026-11-18): Circle dibuat
 // eksplisit oleh owner (di form collab atau lewat POST di bawah ini),
 // tidak lagi otomatis. Semua endpoint butuh JWT; akses dibatasi ke

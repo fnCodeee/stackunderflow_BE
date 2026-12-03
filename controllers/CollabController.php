@@ -16,6 +16,7 @@ require_once BASE_PATH . '/models/CollabModel.php';
 require_once BASE_PATH . '/models/InboxModel.php';
 require_once BASE_PATH . '/models/NotificationModel.php';
 require_once BASE_PATH . '/models/SkillModel.php';
+require_once BASE_PATH . '/models/UserModel.php';
 require_once BASE_PATH . '/models/AiModerationService.php';
 require_once BASE_PATH . '/utils/Response.php';
 
@@ -1143,6 +1144,136 @@ class CollabController
             Response::json(['user_id' => $memberId, 'status' => $status], 200, 'Member status updated');
         } catch (Throwable $e) {
             error_log('[COLLAB PROGRESS ERROR] ' . $e->getMessage());
+            Response::json(null, 500, 'Terjadi kesalahan pada server', false);
+        }
+    }
+
+    /**
+     * Handler untuk POST /api/collab/:id/members/:userId/kick
+     * Owner mengeluarkan satu member: pesan owner dikirim sebagai DM
+     * ke member, member dihapus dari user_collaboration, dan task
+     * miliknya di board collab ini kehilangan assignee (task tetap ada).
+     *
+     * - 400 kalau pesan kosong (message wajib diisi)
+     * - 403 kalau bukan owner, atau owner menendang diri sendiri
+     * - 404 kalau collab / user tidak ada, atau target tidak pernah
+     *   jadi member collab ini
+     * - 409 kalau target sudah bukan member (sudah pernah dikeluarkan)
+     *
+     * Semua langkah jalan dalam satu transaksi: kalau DM gagal
+     * terkirim, kick tidak jalan. Member boleh apply lagi sesudahnya
+     * (aplikasinya jadi 'withdrawn', sama seperti setelah decline).
+     *
+     * @param  array<string, string> $params Path parameters dari Router (memuat 'id', 'userId')
+     * @return void
+     */
+    public static function kickMember(array $params = []): void
+    {
+        $pdo = getDB();
+        try {
+            $userId = $GLOBALS['user']['id'] ?? null;
+
+            if (!$userId) {
+                Response::json(null, 401, 'Unauthorized', false);
+            }
+
+            $collabId = $params['id'] ?? '';
+            $memberId = $params['userId'] ?? '';
+            if ($collabId === '' || $memberId === '') {
+                Response::json(null, 404, 'Member not found', false);
+            }
+
+            $body = $GLOBALS['body'] ?? [];
+            if (empty($body)) {
+                $raw = file_get_contents('php://input');
+                if ($raw) {
+                    $decoded = json_decode($raw, true);
+                    if (is_array($decoded)) {
+                        $body = $decoded;
+                    }
+                }
+            }
+            $message = trim((string) ($body['message'] ?? ''));
+            if ($message === '') {
+                Response::json(null, 400, 'Pesan wajib diisi. Tulis alasan kamu mengeluarkan member ini.', false);
+            }
+
+            $conversationId = null;
+            $sent = null;
+            $pdo->beginTransaction();
+            try {
+                $locked = CollabModel::lockCollabForMembership($pdo, $collabId);
+                if (!$locked) {
+                    $pdo->rollBack();
+                    Response::json(null, 404, 'Collaboration not found', false);
+                }
+
+                if ((string) $locked['user_id'] !== (string) $userId) {
+                    $pdo->rollBack();
+                    Response::json(null, 403, 'Only the owner can remove members', false);
+                }
+
+                if ($memberId === (string) $userId) {
+                    $pdo->rollBack();
+                    Response::json(null, 403, 'Owner tidak bisa mengeluarkan dirinya sendiri', false);
+                }
+
+                $target = UserModel::findById($memberId);
+                if ($target === null) {
+                    $pdo->rollBack();
+                    Response::json(null, 404, 'Member not found', false);
+                }
+
+                // Hapus member; kalau tidak ada barisnya, bedakan yang
+                // sudah pernah jadi member (409) dengan yang tidak
+                // pernah (404) lewat riwayat lamarannya.
+                $del = $pdo->prepare("DELETE FROM user_collaboration WHERE collaboration_id = ? AND user_id = ?");
+                $del->execute([$collabId, $memberId]);
+                if ($del->rowCount() === 0) {
+                    $hadApplication = CollabModel::findApplication($collabId, $memberId) !== null;
+                    $pdo->rollBack();
+                    if ($hadApplication) {
+                        Response::json(null, 409, 'Member ini sudah tidak ada di proyek ini', false);
+                    }
+                    Response::json(null, 404, 'Member not found', false);
+                }
+
+                // (1) DM dulu: kalau ini gagal, transaksi rollback dan
+                // kick tidak jalan. ensureChat memakai ulang room
+                // pasangan yang sudah ada — tidak membuat room kedua.
+                $conversationId = InboxModel::ensureChat((string) $userId, $memberId, $collabId);
+                $sent = InboxModel::insertMessage($pdo, $conversationId, (string) $userId, $message);
+                InboxModel::restoreFor($pdo, $conversationId, $memberId, false);
+
+                // (2) Task miliknya di board ini kehilangan assignee,
+                // tapi task-nya tetap ada.
+                $pdo->prepare("UPDATE collab_tasks SET assignee_id = NULL WHERE collab_id = ? AND assignee_id = ? AND deleted_at IS NULL")
+                    ->execute([$collabId, $memberId]);
+
+                // (3) Aplikasinya jadi withdrawn supaya dia bisa apply
+                // lagi nanti (sama seperti setelah decline).
+                $pdo->prepare("UPDATE collaboration_applications SET status = 'withdrawn' WHERE collab_id = ? AND user_id = ? AND status = 'accepted'")
+                    ->execute([$collabId, $memberId]);
+
+                $pdo->commit();
+            } catch (Throwable $e) {
+                if ($pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+                throw $e;
+            }
+
+            // Realtime best-effort (di luar transaksi): pesan kick sampai
+            // live ke member; kalau realtime mati, polling yang meng-cover.
+            try {
+                Realtime::publishInboxMessage($memberId, (string) $conversationId, (array) $sent);
+            } catch (Throwable $e) {
+                error_log('[COLLAB KICK NOTIF] ' . $e->getMessage());
+            }
+
+            Response::json(['user_id' => $memberId, 'conversation_id' => $conversationId, 'message' => $sent], 200, 'Member removed from the project');
+        } catch (Throwable $e) {
+            error_log('[COLLAB KICK ERROR] ' . $e->getMessage());
             Response::json(null, 500, 'Terjadi kesalahan pada server', false);
         }
     }

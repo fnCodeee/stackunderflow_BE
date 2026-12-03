@@ -82,12 +82,61 @@ class InboxModel
         return $id === false ? null : (string) $id;
     }
 
+    /**
+     * Hash deterministik pasangan dua user (urutannya tidak berpengaruh):
+     * SHA-256 dari "id-terkecil:id-terbesar". Nilai yang sama persis
+     * dihitung SQL backfill migrasi 20261203 (MIN:MAX + SHA2 256).
+     */
+    public static function pairHash(string $a, string $b): string
+    {
+        $lo = strcmp($a, $b) <= 0 ? $a : $b;
+        $hi = $lo === $a ? $b : $a;
+        return hash('sha256', $lo . ':' . $hi);
+    }
+
+    /** ID percakapan pasangan lewat pair_hash, atau null. */
+    public static function findByPairHash(PDO $pdo, string $hash): ?string
+    {
+        $stmt = $pdo->prepare("SELECT id FROM dm_conversations WHERE pair_hash = :hash LIMIT 1");
+        $stmt->execute([':hash' => $hash]);
+        $id = $stmt->fetchColumn();
+        return $id === false ? null : (string) $id;
+    }
+
+    /**
+     * Buat room pasangan secara atomik: INSERT membawa pair_hash yang
+     * UNIQUE, jadi dua request yang balapan tidak bisa membuat dua room.
+     * Yang kalah balapan (23000) membaca ulang room yang menang dan
+     * mengembalikan ID itu — tidak ada room kedua, tidak ada error.
+     */
+    public static function createPairConversation(PDO $pdo, string $a, string $b, ?string $applicationId): string
+    {
+        try {
+            return self::createConversation($pdo, [$a, $b], $applicationId);
+        } catch (PDOException $e) {
+            if ((string) $e->getCode() !== '23000') {
+                throw $e;
+            }
+            $existing = self::findByPairHash($pdo, self::pairHash($a, $b));
+            if ($existing !== null) {
+                return $existing;
+            }
+            throw $e;
+        }
+    }
+
     /** Buat percakapan + baris peserta. Mengembalikan ID percakapan. */
     public static function createConversation(PDO $pdo, array $userIds, ?string $applicationId): string
     {
         $id = self::generateUuid();
-        $stmt = $pdo->prepare("INSERT INTO dm_conversations (id, application_id) VALUES (:id, :app)");
-        $stmt->execute([':id' => $id, ':app' => $applicationId]);
+        // Room dua orang membawa pair_hash supaya UNIQUE di DB yang
+        // menjaga satu pasangan cukup punya satu room. Room dengan
+        // jumlah peserta lain (mis. thread system) hash-nya NULL.
+        $hash = count($userIds) === 2
+            ? self::pairHash((string) $userIds[0], (string) $userIds[1])
+            : null;
+        $stmt = $pdo->prepare("INSERT INTO dm_conversations (id, application_id, pair_hash) VALUES (:id, :app, :hash)");
+        $stmt->execute([':id' => $id, ':app' => $applicationId, ':hash' => $hash]);
 
         $pStmt = $pdo->prepare("INSERT INTO dm_participants (id, conversation_id, user_id) VALUES (:id, :conv, :user)");
         foreach ($userIds as $userId) {
@@ -147,7 +196,7 @@ class InboxModel
             self::restoreFor($pdo, $existing, $me, false);
             return $existing;
         }
-        return self::createConversation($pdo, [$me, $other], null);
+        return self::createPairConversation($pdo, $me, $other, null);
     }
 
     /**
@@ -166,16 +215,21 @@ class InboxModel
         $conversationId = self::findByApplication($pdo, $applicationId);
         $created = false;
         if ($conversationId === null) {
-            // Sudah ada room direct dengan owner (mis. dari tombol Chat
-            // sebelum apply)? Pakai room itu dan tautkan aplikasinya ke
-            // sana, jangan buat room kedua untuk orang yang sama.
-            $directId = self::findDirectConversation($pdo, $applicantId, $ownerId);
-            if ($directId !== null) {
+            // Sudah ada room dengan owner (direct, atau dari lamaran
+            // lain untuk pasangan yang sama)? Pakai room itu dan
+            // tautkan aplikasinya ke sana kalau room belum tertaut
+            // ke aplikasi lain — klaim pertama menang. Jangan buat
+            // room kedua untuk orang yang sama.
+            $pairId = self::findPairConversation($pdo, $applicantId, $ownerId);
+            if ($pairId !== null) {
                 $stmt = $pdo->prepare("UPDATE dm_conversations SET application_id = :app WHERE id = :id AND application_id IS NULL");
-                $stmt->execute([':app' => $applicationId, ':id' => $directId]);
-                $conversationId = $directId;
+                $stmt->execute([':app' => $applicationId, ':id' => $pairId]);
+                $conversationId = $pairId;
             } else {
-                $conversationId = self::createConversation($pdo, [$applicantId, $ownerId], $applicationId);
+                // Atomic: kalau request lain membuat room pasangan ini
+                // di saat yang sama, createPairConversation mengembalikan
+                // room yang menang, bukan membuat room kedua.
+                $conversationId = self::createPairConversation($pdo, $applicantId, $ownerId, $applicationId);
                 $created = true;
             }
         }
