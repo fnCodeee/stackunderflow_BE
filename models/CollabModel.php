@@ -1304,6 +1304,38 @@ class CollabModel
     }
 
     /**
+     * Status mentah (enum DB) satu aplikasi user di satu collab, atau
+     * null kalau belum pernah apply. Dipakai kickMember untuk membedakan
+     * 404 (tidak pernah jadi member) dari 409 (sudah pernah jadi member
+     * tapi sudah dikeluarkan) — tanpa lewat presentasi yang memetakan
+     * 'rejected' jadi 'declined'. Membaca lewat $pdo transaksi supaya
+     * konsisten dengan sisa langkah kick.
+     *
+     * BATAS: status 'withdrawn' ditulis oleh DUA jalur yang tidak bisa
+     * dibedakan dari baris ini saja — kick (dari 'accepted') dan tarik
+     * lamaran sendiri (dari 'pending', lihat withdrawApplicationRow).
+     * Kick memilih 409 untuk 'withdrawn' supaya kick kedua setelah
+     * kick pertama tetap 409; konsekuensinya pelamar yang menarik
+     * lamarannya sendiri lalu di-kick juga mendapat 409, bukan 404.
+     * Tidak ada kolom penyebab/aktor di skema sekarang; kalau pemetaan
+     * itu harus presisi, perlu kolom baru (mis. withdrawn_by) —
+     * sengaja tidak ditambah di sini.
+     *
+     * @param  PDO    $pdo      Koneksi transaksi
+     * @param  string $collabId UUID collaboration
+     * @param  string $userId   UUID user
+     * @return string|null Status mentah ('pending' / 'accepted' /
+     *                     'rejected' / 'withdrawn') atau null
+     */
+    public static function findApplicationStatus(PDO $pdo, string $collabId, string $userId): ?string
+    {
+        $stmt = $pdo->prepare("SELECT status FROM collaboration_applications WHERE collab_id = :collab_id AND user_id = :user_id LIMIT 1");
+        $stmt->execute([':collab_id' => $collabId, ':user_id' => $userId]);
+        $status = $stmt->fetchColumn();
+        return $status === false ? null : (string) $status;
+    }
+
+    /**
      * Satu aplikasi berdasarkan id-nya di dalam satu collab.
      *
      * @param  string $collabId      UUID collaboration

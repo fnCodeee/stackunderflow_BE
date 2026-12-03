@@ -19,7 +19,8 @@ declare(strict_types=1);
  * path (DM masuk room yang sudah ada, member dihapus, task kehilangan
  * assignee tapi tetap ada, aplikasi jadi withdrawn, bisa re-apply),
  * 403 bukan owner / tendang diri sendiri, 400 pesan kosong, 404 bukan
- * member, 409 sudah bukan member.
+ * member (termasuk pelamar pending / ditolak yang tidak pernah jadi
+ * member), 409 sudah bukan member (sudah pernah dikeluarkan).
  *
  * Server test jalan di port 18765 (bukan server user) dan dimatikan
  * lagi di finally.
@@ -224,6 +225,10 @@ try {
     $kickA = uuid();
     $kickB = uuid();
     $kickStranger = uuid();
+    $kickC = uuid();
+    $kickD = uuid();
+    $kickE = uuid();
+    $kickF = uuid();
     $kickCollab = uuid();
     $kickTaskId = null;
     $stmt = $db->prepare("INSERT INTO users (id, username, password, email, is_active, created_at) VALUES (:id, :u, :p, :e, 1, NOW())");
@@ -232,6 +237,10 @@ try {
         [$kickA, "kick-a-$suffix"],
         [$kickB, "kick-b-$suffix"],
         [$kickStranger, "kick-stranger-$suffix"],
+        [$kickC, "kick-c-$suffix"],
+        [$kickD, "kick-d-$suffix"],
+        [$kickE, "kick-e-$suffix"],
+        [$kickF, "kick-f-$suffix"],
     ] as [$uid, $uname]) {
         $stmt->execute([':id' => $uid, ':u' => $uname, ':p' => $hash, ':e' => "$uname@example.test"]);
     }
@@ -308,9 +317,18 @@ try {
         // fallback sehingga assignee yang sudah kosong terbaca gagal.
         check('kick mengosongkan assignee task', $taskAfter !== null && array_key_exists('assignee_id', $taskAfter) && $taskAfter['assignee_id'] === null);
         check('kick tidak membuat room DM kedua', countPairRooms($db, $kickOwner, $kickA) === $roomsBefore && $roomsBefore === 1);
+        // Pesan dicari kehadirannya, bukan posisi terakhir: messagesForUser
+        // mengurutkan created_at ASC, id ASC; created_at beresolusi 1 detik
+        // dan id UUID acak, jadi dua pesan dalam detik yang sama urutannya acak.
         $msgsAfter = InboxModel::messagesForUser($kickRoom, $kickOwner) ?? [];
-        $last = end($msgsAfter);
-        check('pesan kick masuk ke room yang sudah ada', $last !== false && ($last['body'] ?? '') === $kickMsg && ($last['sender_id'] ?? '') === $kickOwner);
+        $kickMsgFound = false;
+        foreach ($msgsAfter as $m) {
+            if (($m['body'] ?? '') === $kickMsg && ($m['sender_id'] ?? '') === $kickOwner) {
+                $kickMsgFound = true;
+                break;
+            }
+        }
+        check('pesan kick masuk ke room yang sudah ada', $kickMsgFound);
         $appAfter = CollabModel::findApplication($kickCollab, $kickA);
         check('aplikasi member jadi withdrawn setelah kick', $appAfter !== null && ($appAfter['status'] ?? '') === 'withdrawn');
 
@@ -322,6 +340,57 @@ try {
         check('re-apply 201 setelah kick', ($r['status'] ?? 0) === 201);
         $appReapply = CollabModel::findApplication($kickCollab, $kickA);
         check('aplikasi kembali pending setelah re-apply', $appReapply !== null && ($appReapply['status'] ?? '') === 'pending');
+
+        // 404/409: pelamar yang tidak pernah jadi member -> 404,
+        // bukan 409. C lamarannya ditolak owner, D masih pending.
+        $appC = CollabModel::createApplication($kickCollab, $kickC, 'mau gabung');
+        CollabModel::declineApplicationRow($kickCollab, (string) $appC['id']);
+        $r = httpJson('POST', "$kickBase/api/collab/$kickCollab/members/$kickC/kick", $token($kickOwner), ['message' => $kickMsg]);
+        check('kick 404 kalau target pelamar yang ditolak', ($r['status'] ?? 0) === 404);
+
+        $appD = CollabModel::createApplication($kickCollab, $kickD, 'mau gabung');
+        $r = httpJson('POST', "$kickBase/api/collab/$kickCollab/members/$kickD/kick", $token($kickOwner), ['message' => $kickMsg]);
+        check('kick 404 kalau target masih pending (belum pernah jadi member)', ($r['status'] ?? 0) === 404);
+
+        // 409 terdokumentasi: pelamar yang menarik sendiri lamarannya saat
+        // masih pending (withdrawn) tidak bisa dibedakan dari yang sudah
+        // pernah jadi member — skema tidak punya kolom withdrawn_by — jadi
+        // kick mengembalikan 409, bukan 404. Test ini mengunci perilaku itu.
+        $appE = CollabModel::createApplication($kickCollab, $kickE, 'mau gabung');
+        CollabModel::withdrawApplicationRow($kickCollab, $kickE);
+        $r = httpJson('POST', "$kickBase/api/collab/$kickCollab/members/$kickE/kick", $token($kickOwner), ['message' => $kickMsg]);
+        check('kick 409 kalau target menarik sendiri lamarannya (withdrawn)', ($r['status'] ?? 0) === 409);
+
+        // Rollback kalau DM gagal: pesan 70.000 karakter ditolak DB dev
+        // (22001 Data too long for column 'body') — kick harus 500 dan
+        // tidak mengubah apa pun, termasuk tidak meninggalkan room baru.
+        $appF = CollabModel::createApplication($kickCollab, $kickF, 'mau gabung');
+        CollabModel::acceptApplicationRow($db, $kickCollab, (string) $appF['id']);
+        CollabModel::insertMember($db, $kickCollab, $kickF);
+        $kickTaskF = PlannerModel::createTask([
+            'collab_id' => $kickCollab,
+            'section_id' => null,
+            'title' => 'Tugas F',
+            'assignee_id' => $kickF,
+            'created_by' => $kickOwner,
+            'due_date' => '2026-12-10',
+            'start_date' => null,
+            'icon' => null,
+            'blocks_json' => null,
+            'pencilled' => 0,
+            'follows_task_id' => null,
+            'gap_days' => null,
+        ]);
+        $kickTaskFId = (string) $kickTaskF['id'];
+        $hugeMsg = str_repeat('x', 70000);
+        $r = httpJson('POST', "$kickBase/api/collab/$kickCollab/members/$kickF/kick", $token($kickOwner), ['message' => $hugeMsg]);
+        check('kick 500 kalau DM gagal (pesan terlalu panjang)', ($r['status'] ?? 0) === 500);
+        check('kick gagal tidak menghapus member', CollabModel::isMember($kickCollab, $kickF));
+        $taskFAfter = PlannerModel::findTask($kickTaskFId);
+        check('kick gagal tidak mengubah task', $taskFAfter !== null && array_key_exists('assignee_id', $taskFAfter) && $taskFAfter['assignee_id'] === $kickF);
+        $appFAfter = CollabModel::findApplication($kickCollab, $kickF);
+        check('kick gagal tidak mengubah aplikasi', $appFAfter !== null && ($appFAfter['status'] ?? '') === 'accepted');
+        check('kick gagal tidak meninggalkan room baru', countPairRooms($db, $kickOwner, $kickF) === 0);
 
         if (is_resource($server)) {
             fclose($serverPipes[0]);
@@ -353,13 +422,24 @@ try {
             $db->prepare("DELETE FROM dm_participants WHERE conversation_id = ?")->execute([$rid]);
             $db->prepare("DELETE FROM dm_conversations WHERE id = ?")->execute([$rid]);
         }
+        // E tidak pernah punya room (409 sebelum DM), F tidak boleh punya
+        // room (kick gagal rollback) — bersihkan kalau test gagal dan ada
+        // yang tertinggal.
+        foreach ([$kickE, $kickF] as $otherId) {
+            $stmt->execute([$kickOwner, $otherId]);
+            foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $rid) {
+                $db->prepare("DELETE FROM dm_messages WHERE conversation_id = ?")->execute([$rid]);
+                $db->prepare("DELETE FROM dm_participants WHERE conversation_id = ?")->execute([$rid]);
+                $db->prepare("DELETE FROM dm_conversations WHERE id = ?")->execute([$rid]);
+            }
+        }
         $db->prepare("DELETE FROM collab_tasks WHERE collab_id = ?")->execute([$kickCollab]);
         $db->prepare("DELETE FROM collab_planner_job_roles WHERE collab_id = ?")->execute([$kickCollab]);
         $db->prepare("DELETE FROM collab_planner_roles WHERE collab_id = ?")->execute([$kickCollab]);
         $db->prepare("DELETE FROM collaboration_applications WHERE collab_id = ?")->execute([$kickCollab]);
         $db->prepare("DELETE FROM user_collaboration WHERE collaboration_id = ?")->execute([$kickCollab]);
         $db->prepare("DELETE FROM collaborations WHERE id = ?")->execute([$kickCollab]);
-        $db->prepare("DELETE FROM users WHERE id IN (?, ?, ?, ?)")->execute([$kickOwner, $kickA, $kickB, $kickStranger]);
+        $db->prepare("DELETE FROM users WHERE id IN (?, ?, ?, ?, ?, ?, ?, ?)")->execute([$kickOwner, $kickA, $kickB, $kickStranger, $kickC, $kickD, $kickE, $kickF]);
     }
     if (isset($server) && is_resource($server)) {
         proc_terminate($server);

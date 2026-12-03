@@ -1160,9 +1160,11 @@ class CollabController
      *   jadi member collab ini
      * - 409 kalau target sudah bukan member (sudah pernah dikeluarkan)
      *
-     * Semua langkah jalan dalam satu transaksi: kalau DM gagal
-     * terkirim, kick tidak jalan. Member boleh apply lagi sesudahnya
-     * (aplikasinya jadi 'withdrawn', sama seperti setelah decline).
+     * Urutan di dalam satu transaksi: (1) DM owner dulu, (2) hapus
+     * member, (3) kosongkan assignee task-nya, (4) aplikasinya jadi
+     * 'withdrawn'. Kalau DM gagal terkirim, kick tidak jalan — belum
+     * ada baris yang dihapus; rollback tetap jadi pengaman. Member
+     * boleh apply lagi sesudahnya (sama seperti setelah decline).
      *
      * @param  array<string, string> $params Path parameters dari Router (memuat 'id', 'userId')
      * @return void
@@ -1224,33 +1226,60 @@ class CollabController
                     Response::json(null, 404, 'Member not found', false);
                 }
 
-                // Hapus member; kalau tidak ada barisnya, bedakan yang
-                // sudah pernah jadi member (409) dengan yang tidak
-                // pernah (404) lewat riwayat lamarannya.
-                $del = $pdo->prepare("DELETE FROM user_collaboration WHERE collaboration_id = ? AND user_id = ?");
-                $del->execute([$collabId, $memberId]);
-                if ($del->rowCount() === 0) {
-                    $hadApplication = CollabModel::findApplication($collabId, $memberId) !== null;
+                // (0) Cek member dulu dengan SELECT — bukan DELETE —
+                // supaya DM (langkah 1) tidak pernah terkirim ke orang
+                // yang bukan member. Lock FOR UPDATE di row collab di
+                // atas membuat cek + hapus ini berurutan antar request
+                // untuk collab yang sama.
+                $memberStmt = $pdo->prepare("SELECT 1 FROM user_collaboration WHERE collaboration_id = ? AND user_id = ? LIMIT 1");
+                $memberStmt->execute([$collabId, $memberId]);
+                if ($memberStmt->fetchColumn() === false) {
+                    // Bukan member: bedakan yang sudah pernah jadi
+                    // member (409) dengan yang tidak pernah (404)
+                    // lewat status mentah lamarannya. 'accepted' =
+                    // pernah jadi member; 'withdrawn' = sudah pernah
+                    // dikeluarkan (kick menulis status ini).
+                    // 'pending' / 'rejected' / tanpa lamaran = tidak
+                    // pernah jadi member. Batas: 'withdrawn' juga
+                    // dipakai lamaran yang ditarik sendiri saat masih
+                    // pending — skema sekarang tidak bisa membedakan
+                    // keduanya (lihat findApplicationStatus).
+                    $appStatus = CollabModel::findApplicationStatus($pdo, $collabId, $memberId);
                     $pdo->rollBack();
-                    if ($hadApplication) {
+                    if ($appStatus === 'accepted' || $appStatus === 'withdrawn') {
                         Response::json(null, 409, 'Member ini sudah tidak ada di proyek ini', false);
                     }
                     Response::json(null, 404, 'Member not found', false);
                 }
 
                 // (1) DM dulu: kalau ini gagal, transaksi rollback dan
-                // kick tidak jalan. ensureChat memakai ulang room
-                // pasangan yang sudah ada — tidak membuat room kedua.
+                // kick tidak jalan — belum ada baris yang dihapus.
+                // ensureChat memakai ulang room pasangan yang sudah ada
+                // — tidak membuat room kedua. ensureChat memakai
+                // getDB(), satu koneksi yang sama dengan $pdo, jadi
+                // pembuatan room ikut di dalam transaksi ini dan ikut
+                // rollback kalau langkah berikut gagal.
                 $conversationId = InboxModel::ensureChat((string) $userId, $memberId, $collabId);
                 $sent = InboxModel::insertMessage($pdo, $conversationId, (string) $userId, $message);
                 InboxModel::restoreFor($pdo, $conversationId, $memberId, false);
 
-                // (2) Task miliknya di board ini kehilangan assignee,
+                // (2) Hapus member. RowCount 0 di sini tidak mungkin
+                // lewat jalur normal (baris sudah dicek di atas di
+                // bawah lock collab yang sama) — kalau toh terjadi,
+                // rollback supaya DM ikut batal.
+                $del = $pdo->prepare("DELETE FROM user_collaboration WHERE collaboration_id = ? AND user_id = ?");
+                $del->execute([$collabId, $memberId]);
+                if ($del->rowCount() === 0) {
+                    $pdo->rollBack();
+                    Response::json(null, 409, 'Member ini sudah tidak ada di proyek ini', false);
+                }
+
+                // (3) Task miliknya di board ini kehilangan assignee,
                 // tapi task-nya tetap ada.
                 $pdo->prepare("UPDATE collab_tasks SET assignee_id = NULL WHERE collab_id = ? AND assignee_id = ? AND deleted_at IS NULL")
                     ->execute([$collabId, $memberId]);
 
-                // (3) Aplikasinya jadi withdrawn supaya dia bisa apply
+                // (4) Aplikasinya jadi withdrawn supaya dia bisa apply
                 // lagi nanti (sama seperti setelah decline).
                 $pdo->prepare("UPDATE collaboration_applications SET status = 'withdrawn' WHERE collab_id = ? AND user_id = ? AND status = 'accepted'")
                     ->execute([$collabId, $memberId]);
