@@ -313,13 +313,15 @@ class AuthController
             $token = JWT::encode([
                 'id' => $user['id'],
             ]);
+            $profile = ProfileModel::findByUserId((string) $user['id']);
             $responseData = [
-                'id'       => $user['id'],
-                'username' => $user['username'],
-                'full_name' => ProfileModel::findByUserId((string) $user['id'])['full_name'] ?? '',
-                'role'     => $user['role'] ?? 'user',
-                'token'    => $token,
-                'email'    => $user['email'] ?? $email,
+                'id'                => $user['id'],
+                'username'          => $user['username'],
+                'full_name'         => $profile['full_name'] ?? '',
+                'photo_profile_url' => $profile['photo_profile_url'] ?? ProfileModel::DEFAULT_PHOTO_URL,
+                'role'              => $user['role'] ?? 'user',
+                'token'             => $token,
+                'email'             => $user['email'] ?? $email,
                 'email_verified' => true,
             ];
             Response::json($responseData, 200, 'Yeayy.. Login Google Berhasil!', true);
@@ -421,12 +423,14 @@ class AuthController
             ]);
 
             // 5. Response sukses tanpa membocorkan password / password hash
+            $profile = ProfileModel::findByUserId((string) $user['id']);
             $responseData = [
-                'id'       => $user['id'],
-                'username' => $user['username'],
-                'full_name' => ProfileModel::findByUserId((string) $user['id'])['full_name'] ?? '',
-                'role'     => $user['role'] ?? 'user',
-                'token'    => $token,
+                'id'                => $user['id'],
+                'username'          => $user['username'],
+                'full_name'         => $profile['full_name'] ?? '',
+                'photo_profile_url' => $profile['photo_profile_url'] ?? ProfileModel::DEFAULT_PHOTO_URL,
+                'role'              => $user['role'] ?? 'user',
+                'token'             => $token,
             ];
 
             if (isset($user['email']) && $user['email'] !== null) {
