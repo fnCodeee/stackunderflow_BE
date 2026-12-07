@@ -1,13 +1,21 @@
 # Underflow backend — PHP Native + PDO MySQL, tanpa framework / Composer.
-# Runtime mengikuti cara jalan yang sudah dipakai selama ini (start.sh):
-# PHP built-in server dengan document root public/ (front controller).
-FROM php:8.2-cli
+# Deploy di STB2 cyberdeck: PHP-FPM + Nginx, bukan php -S.
+# Base image disamakan dengan host dev: PHP 8.5, arm64 (STB).
+FROM php:8.5-fpm-alpine
 
-# Ekstensi yang dipakai kode:
-# - pdo_mysql : koneksi database (config/database.php) — tidak ada di image bawaan
-# - curl      : Google OAuth, upload Cloudinary, publish realtime
-#               (sudah termasuk di image resmi php:*-cli, sama seperti mbstring & openssl)
-RUN docker-php-ext-install pdo_mysql
+# Ekstensi yang dipakai kode (terverifikasi dari grep code 4 Des 2026):
+# - pdo_mysql : config/database.php, 790x pemakaian PDO
+# - mbstring  : utils/SkillGuard.php — mb_strlen, mb_substr, mb_strtolower
+# - curl      : utils/Realtime.php, Google OAuth, Cloudinary — curl_init/exec
+# - opcache   : cache opcode, wajib buat FPM biar tidak parse ulang tiap request
+# - openssl   : JWT (utils/JWT.php) — sudah built-in di image php:*-fpm, tapi
+#               tetap diverifikasi lewat `php -m` setelah build.
+RUN apk add --no-cache \
+      libcurl \
+      curl-dev \
+      oniguruma-dev \
+    && docker-php-ext-install pdo_mysql mbstring curl opcache \
+    && rm -rf /var/cache/apk/*
 
 WORKDIR /var/www/html
 
@@ -16,7 +24,8 @@ WORKDIR /var/www/html
 # di-mount oleh docker-compose dari .env.docker menjadi .env di dalam container.
 COPY . .
 
-EXPOSE 8000
+# PHP-FPM listen di 9000, HANYA diakses Nginx di network yang sama.
+# Jangan expose 9000 ke host. Yang expose ke host itu Nginx di 8000.
+EXPOSE 9000
 
-# 0.0.0.0 wajib di dalam container — "localhost" hanya bisa diakses dari dalam container.
-CMD ["php", "-S", "0.0.0.0:8000", "-t", "public"]
+CMD ["php-fpm"]
