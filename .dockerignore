@@ -1,0 +1,5 @@
+.git
+.env
+.env.docker
+*.log
+binlog-backup-20261127

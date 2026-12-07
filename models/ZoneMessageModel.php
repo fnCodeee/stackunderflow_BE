@@ -2,176 +2,226 @@
 
 /**
  * models/ZoneMessageModel.php
- * ─────────────────────────────────────────────────────────────────────────────
- * ZONE MESSAGE MODEL (Data Access Layer)
+ * =============================================================================
+ * ZONE MESSAGE MODEL (Data Access Layer) — Circle Phase 2 (messaging).
  *
- * Bertanggung jawab terhadap operasi READ untuk tabel `zone_messages`
- * menggunakan PDO Prepared Statements.
+ * Bertanggung jawab terhadap operasi database untuk tabel
+ * `zone_messages` (struktur Collaboration -> Circle -> Zone ->
+ * Zone Messages). Tabelnya sudah ada sejak skema awal:
+ *  - id        varchar(36) uuid
+ *  - zone_id   FK -> zone.id (cascade)
+ *  - user_id   FK -> users.id (cascade)
+ *  - message   TEXT
+ *  - timestamp DATETIME default CURRENT_TIMESTAMP
+ * Tidak ada kolom reply / lampiran / soft delete — itu Phase 3.
  *
- * Phase 2A — Message Retrieval:
- *   - listByZone(): ambil pesan sebuah zone dengan identitas author
- *     (JOIN users + profiles), pagination kursor deterministik berdasarkan
- *     pasangan (timestamp, id), dan konversi waktu ke ISO 8601 (WIB +07:00)
- *     yang konsisten dengan konvensi mapping Post di frontend.
- *
- * Konvensi: model mengembalikan hasil BAKU (timestamp MySQL asli, author
- * sebagai objek, limit/cursor mentah). Penyusunan payload akhir
- * (penamaan key, format ISO) dilakukan di controller agar konsisten
- * dengan gaya PostController (PostModel mengembalikan hasil baku).
- * ─────────────────────────────────────────────────────────────────────────────
+ * Paginasi riwayat memakai kursor (timestamp, id): pesan diambil
+ * menurun (terbaru dulu) mulai dari kursor, lalu controller
+ * membaliknya menjadi urutan kronologis untuk frontend.
+ * =============================================================================
  */
 
 declare(strict_types=1);
 
 require_once BASE_PATH . '/config/database.php';
-require_once BASE_PATH . '/models/ProfileModel.php';
 
 class ZoneMessageModel
 {
     /**
-     * Ambil pesan sebuah zone, diurutkan terlama → terbaru
-     * (timestamp ASC, id ASC), dengan kursor "before" untuk mengambil
-     * halaman pesan yang lebih lama.
+     * Simpan satu pesan, lalu kembalikan barisnya lengkap dengan
+     * nama + foto penulis (bentuk siap presentasi).
      *
-     * Cara kerja kursor:
-     *  - Jika $beforeId diberikan, kursor posisi (timestamp, id) diambil
-     *    dari pesan tersebut, lalu query mengambil pesan-pesan yang
-     *    LEBIH LAMA dari kursor, diurutkan DESC, diambil $limit baris,
-     *    lalu di-reverse jadi ASC. Ini membuat pagination deterministik
-     *    meskipun beberapa pesan berbagi timestamp yang sama.
-     *  - Jika $beforeId kosong/NULL/invalid, diambil dari ujung terlama
-     *    (tanpa filter kursor) — halaman pertama.
-     *
-     * @param  string      $zoneId   Zone tujuan
-     * @param  int         $limit    Jumlah pesan per halaman
-     * @param  string|null $beforeId ID pesan sebagai kursor, null = tanpa filter
-     * @param  PDO|null    $pdo
-     * @return array{
-     *   messages: array<int, array{
-     *     id: string,
-     *     zone_id: string,
-     *     message: string,
-     *     timestamp: string,
-     *     author: array{
-     *       id: ?string,
-     *       username: string,
-     *       photo_profile_url: ?string
-     *     }
-     *   }>,
-     *   hasMore: bool
-     * }
+     * @return array<string, mixed>
      */
-    public static function listByZone(string $zoneId, int $limit, ?string $beforeId, ?PDO $pdo = null): array
+    public static function create(string $zoneId, string $userId, string $content, ?string $replyToId = null, ?PDO $pdo = null): array
     {
         $db = $pdo ?? getDB();
+        $id = self::generateUuid();
 
-        // ── 1. Tentukan kursor posisi (timestamp, id) dari $beforeId ────────
-        $curTs = null;
-        $curId = null;
+        $stmt = $db->prepare(
+            "INSERT INTO zone_messages (id, zone_id, user_id, message, reply_to_id)
+             VALUES (:id, :zone_id, :user_id, :message, :reply_to_id)"
+        );
+        $stmt->execute([
+            ':id' => $id,
+            ':zone_id' => $zoneId,
+            ':user_id' => $userId,
+            ':message' => $content,
+            ':reply_to_id' => $replyToId,
+        ]);
 
-        if ($beforeId !== null && $beforeId !== '') {
-            $cursorStmt = $db->prepare(
-                "SELECT timestamp, id FROM zone_messages
-                 WHERE zone_id = ? AND id = ? LIMIT 1"
-            );
-            $cursorStmt->execute([$zoneId, $beforeId]);
-            $cursor = $cursorStmt->fetch();
-
-            // Kursor yang tidak valid / tidak milik zone ini diperlakukan
-            // sebagai "tanpa filter" (aman, tidak error).
-            if (is_array($cursor)) {
-                $curTs = $cursor['timestamp'];
-                $curId = $cursor['id'];
-            }
+        $row = self::findById($id, $db);
+        if ($row === null) {
+            throw new RuntimeException('Zone message vanished right after insert');
         }
 
-        // ── 2. Ambil halaman + identitas author ──────────────────────────────
-        // Semua parameter bersifat positional (?) — PDO/MySQL tidak
-        // mengizinkan campuran named dan positional dalam satu eksekusi
-        // (SQLSTATE[HY093]).
-        // ORDER BY DESC (ambil dari ujung "lama"), lalu di-reverse jadi ASC.
-        $whereBefore = '';
-        $params = [$zoneId];
-
-        if ($curTs !== null && $curId !== null) {
-            // Ambil pesan LEBIH LAMA dari kursor:
-            //   (timestamp, id) < (cursor.timestamp, cursor.id)
-            $whereBefore = " AND (zm.timestamp < ? OR (zm.timestamp = ? AND zm.id < ?))";
-            $params[] = $curTs;
-            $params[] = $curTs;
-            $params[] = $curId;
-        }
-        $params[] = $limit;
-
-        $sql = "
-            SELECT
-                zm.id,
-                zm.zone_id,
-                zm.message,
-                zm.timestamp,
-                u.id AS author_id,
-                u.username,
-                pr.photo_profile_url
-            FROM zone_messages zm
-            LEFT JOIN users u     ON u.id = zm.user_id
-            LEFT JOIN profiles pr ON pr.user_id = zm.user_id
-            WHERE zm.zone_id = ?{$whereBefore}
-            ORDER BY zm.timestamp DESC, zm.id DESC
-            LIMIT ?
-        ";
-
-        $stmt = $db->prepare($sql);
-        $stmt->execute($params);
-        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
-
-        // ── Deteksi apakah masih ada halaman berikutnya ──────────────────────
-        // Jika jumlah baris == limit, kemungkinan masih ada pesan yang lebih
-        // lama. nextCursor di controller = id pesan terlama di halaman ini.
-        $hasMore = count($rows) === $limit;
-
-        // ── Susun message + author (null-safe), urutkan ASC ──────────────────
-        $rows = array_reverse($rows);
-
-        $messages = [];
-        foreach ($rows as $row) {
-            $messages[] = [
-                'id'        => $row['id'],
-                'zone_id'   => $row['zone_id'],
-                'message'   => $row['message'],
-                'timestamp' => $row['timestamp'],
-                'author'    => [
-                    'id'                => $row['author_id'] ?? null,
-                    'username'          => $row['username'] ?? '',
-                    'photo_profile_url' => $row['photo_profile_url'] ?? ProfileModel::DEFAULT_PHOTO_URL,
-                ],
-            ];
-        }
-
-        return [
-            'messages' => $messages,
-            'hasMore'  => $hasMore,
-        ];
+        return $row;
     }
 
     /**
-     * Konversi MySQL DATETIME ("YYYY-MM-DD HH:MM:SS") menjadi ISO 8601
-     * dengan offset WIB (+07:00). Konsisten dengan `toIso` pada
-     * features/dashboard/mapping.ts di frontend (mapping Post).
+     * Satu pesan berdasarkan ID, dengan nama + foto penulis.
      *
-     * Jika input sudah ISO (mengandung 'T' atau '+'), dilewatkan apa adanya.
-     *
-     * @param  string|null $timestamp
-     * @return string|null
+     * @return array<string, mixed>|null
      */
-    public static function toIso8601Wib(?string $timestamp): ?string
+    public static function findById(string $id, ?PDO $pdo = null): ?array
     {
-        if ($timestamp === null || $timestamp === '') {
+        $db = $pdo ?? getDB();
+        $stmt = $db->prepare(
+            "SELECT zm.*, u.username, pr.full_name, pr.photo_profile_url
+             FROM zone_messages zm
+             JOIN users u ON u.id = zm.user_id
+             LEFT JOIN profiles pr ON pr.user_id = u.id
+             WHERE zm.id = :id
+             LIMIT 1"
+        );
+        $stmt->execute([':id' => $id]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+
+        return $row ?: null;
+    }
+
+    /**
+     * Beberapa pesan sekaligus berdasarkan ID (untuk melampirkan
+     * kutipan reply ke daftar pesan), terindeks oleh ID pesan.
+     *
+     * @param  array<int, string> $ids
+     * @return array<string, array<string, mixed>>
+     */
+    public static function findManyByIds(array $ids, ?PDO $pdo = null): array
+    {
+        if ($ids === []) {
+            return [];
+        }
+        $db = $pdo ?? getDB();
+        $placeholders = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $db->prepare(
+            "SELECT zm.*, u.username, pr.full_name, pr.photo_profile_url
+             FROM zone_messages zm
+             JOIN users u ON u.id = zm.user_id
+             LEFT JOIN profiles pr ON pr.user_id = u.id
+             WHERE zm.id IN ($placeholders)"
+        );
+        $stmt->execute(array_values($ids));
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+            $out[(string) $row['id']] = $row;
+        }
+        return $out;
+    }
+    /**
+     * Ubah isi pesan (fitur edit): edited_at ditandai dengan waktu
+     * server (NOW(), basis yang sama dengan kolom timestamp).
+     * Mengembalikan baris terbaru, atau null bila pesan tidak ada
+     * atau sudah terhapus.
+     *
+     * @return array<string, mixed>|null
+     */
+    public static function updateContent(string $id, string $content, ?PDO $pdo = null): ?array
+    {
+        $db = $pdo ?? getDB();
+        $stmt = $db->prepare(
+            "UPDATE zone_messages
+             SET message = :message, edited_at = NOW()
+             WHERE id = :id AND deleted_at IS NULL"
+        );
+        $stmt->execute([':message' => $content, ':id' => $id]);
+        if ($stmt->rowCount() === 0) {
             return null;
         }
-        if (str_contains($timestamp, 'T') || str_contains($timestamp, '+')) {
-            return $timestamp;
+
+        return self::findById($id, $db);
+    }
+
+    /**
+     * Soft delete satu pesan: baris tetap ada (deleted_at terisi)
+     * tapi tidak pernah ditampilkan lagi. False bila pesan tidak
+     * ada atau sudah terhapus sebelumnya.
+     */
+    public static function softDelete(string $id, ?PDO $pdo = null): bool
+    {
+        $db = $pdo ?? getDB();
+        $stmt = $db->prepare(
+            "UPDATE zone_messages
+             SET deleted_at = NOW()
+             WHERE id = :id AND deleted_at IS NULL"
+        );
+        $stmt->execute([':id' => $id]);
+
+        return $stmt->rowCount() > 0;
+    }
+
+    /**
+     * Riwayat pesan satu zone, terbaru dulu.
+     *
+     * $before adalah kursor pesan tertua yang sudah dimiliki klien
+     * (['timestamp' => string, 'id' => string]); null mengambil
+     * halaman pertama (pesan-pesan terakhir).
+     *
+     * @param  array{timestamp: string, id: string}|null $before
+     * @return array<int, array<string, mixed>>
+     */
+    public static function listByZone(string $zoneId, int $limit, ?array $before = null, ?PDO $pdo = null): array
+    {
+        $db = $pdo ?? getDB();
+
+        $sql = "SELECT zm.*, u.username, pr.full_name, pr.photo_profile_url
+                FROM zone_messages zm
+                JOIN users u ON u.id = zm.user_id
+                LEFT JOIN profiles pr ON pr.user_id = u.id
+                WHERE zm.zone_id = :zone_id AND zm.deleted_at IS NULL";
+        $bind = [':zone_id' => $zoneId];
+
+        if ($before !== null) {
+            // Dua placeholder terpisah untuk nilai timestamp yang sama:
+            // PDO native prepares menolak nama placeholder yang muncul
+            // dua kali dalam satu statement (HY093).
+            $sql .= " AND (zm.timestamp < :before_ts
+                        OR (zm.timestamp = :before_ts_eq AND zm.id < :before_id))";
+            $bind[':before_ts'] = $before['timestamp'];
+            $bind[':before_ts_eq'] = $before['timestamp'];
+            $bind[':before_id'] = $before['id'];
         }
-        // "2026-11-11 18:41:33" → "2026-11-11T18:41:33+07:00"
-        return str_replace(' ', 'T', $timestamp) . '+07:00';
+
+        $sql .= " ORDER BY zm.timestamp DESC, zm.id DESC LIMIT :limit";
+
+        $stmt = $db->prepare($sql);
+        foreach ($bind as $key => $value) {
+            $stmt->bindValue($key, $value, PDO::PARAM_STR);
+        }
+        $stmt->bindValue(':limit', $limit, PDO::PARAM_INT);
+        $stmt->execute();
+
+        return $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    /**
+     * Helper: Generate UUID v4 standar (RFC 4122).
+     */
+    /** Menghapus semua pesan di satu zone (dipakai saat zone dihapus). */
+    public static function deleteByZoneId(string $zoneId, ?PDO $pdo = null): bool
+    {
+        $db = $pdo ?? getDB();
+        $stmt = $db->prepare("DELETE FROM zone_messages WHERE zone_id = :zone_id");
+        return $stmt->execute([':zone_id' => $zoneId]);
+    }
+
+    /** Menghapus semua pesan di semua zone milik satu circle. */
+    public static function deleteByCircleId(string $circleId, ?PDO $pdo = null): bool
+    {
+        $db = $pdo ?? getDB();
+        $stmt = $db->prepare(
+            "DELETE zm FROM zone_messages zm
+             JOIN zone z ON z.id = zm.zone_id
+             WHERE z.circle_id = :circle_id"
+        );
+        return $stmt->execute([':circle_id' => $circleId]);
+    }
+
+    public static function generateUuid(): string
+    {
+        $data = random_bytes(16);
+        $data[6] = chr(ord($data[6]) & 0x0f | 0x40); // versi 4
+        $data[8] = chr(ord($data[8]) & 0x3f | 0x80); // variant RFC 4122
+        return vsprintf('%s%s-%s-%s-%s-%s%s%s', str_split(bin2hex($data), 4));
     }
 }

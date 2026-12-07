@@ -1,0 +1,54 @@
+# Underflow backend — Fase 2: PHP-FPM + Nginx di STB2 cyberdeck.
+#
+# Database TIDAK dibuat di compose ini: DB sudah tersedia di container
+# sebelah bernama "lorem" di server yang sama, MySQL jalan di port host 3306.
+# Backend menjangkaunya lewat host.docker.internal:3306.
+# Syaratnya: container lorem harus me-publish port 3306 ke host (sudah).
+#
+# Kredensial tidak ditulis di file ini (file ini aman di-commit):
+# semuanya ada di .env.docker — salinan .env dengan DB_HOST,
+# DB_USER, REALTIME_URL, dan CORS disesuaikan untuk STB.
+# File itu sudah masuk .gitignore, jangan di-commit.
+
+services:
+  backend:
+    build: .
+    container_name: underflow-backend
+    restart: unless-stopped
+    mem_limit: 256m
+    expose:
+      - "9000"
+    # Di Linux, host.docker.internal tidak otomatis tersedia —
+    # baris ini memetakannya ke gateway host supaya selalu resolve.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      # Aplikasi membaca file .env lewat config/env.php (bukan env var
+      # container), jadi .env.docker di-mount menimpa .env di container.
+      - ./.env.docker:/var/www/html/.env:ro
+
+  nginx:
+    image: nginx:alpine
+    container_name: underflow-nginx
+    restart: unless-stopped
+    mem_limit: 64m
+    ports:
+      - "8000:80"
+    volumes:
+      - ./nginx/default.conf:/etc/nginx/conf.d/default.conf:ro
+      - .:/var/www/html:ro
+    depends_on:
+      - backend
+
+  # Pembersih file yatim Cloudinary (scripts/cleanup_orphan_media.php):
+  # gambar yang terunggah tapi tidak pernah dirujuk post/collab/profil
+  # mana pun dihapus setelah 24 jam. Service ini tidur 24 jam di antara
+  # dua kali jalan, jadi praktis tidak memakai sumber daya.
+  media-cleaner:
+    build: .
+    container_name: underflow-media-cleaner
+    restart: unless-stopped
+    mem_limit: 128m
+    volumes:
+      - ./.env.docker:/var/www/html/.env:ro
+    command: ["sh", "-c", "while true; do php scripts/cleanup_orphan_media.php --execute; sleep 86400; done"]
