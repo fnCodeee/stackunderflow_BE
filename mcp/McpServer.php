@@ -11,6 +11,8 @@ declare(strict_types=1);
  * Handler tidak membaca $_SERVER dan tidak memanggil exit().
  *
  * Auth:
+ * - Access token OAuth berawalan uf_oat_ divalidasi service layer
+ *   (audience resource MCP, consent, scope read-only).
  * - PAT database berawalan uf_mcp_ divalidasi service layer. Scope
  *   menentukan tool yang terlihat dan boleh dipanggil.
  * - Token dev env Fase 0 tetap ada khusus non-production untuk tool
@@ -46,7 +48,7 @@ final class McpServer
 
     /**
      * @param array<string, mixed> $config
-     * @param array<string, callable> $deps authenticatePat, getMyProfile,
+     * @param array<string, callable> $deps authenticatePat, authenticateOAuth, getMyProfile,
      *        searchCollaborations, getCollaboration, listMyCollaborations,
      *        listMyTasks, audit
      */
@@ -165,6 +167,9 @@ final class McpServer
         if (str_starts_with($presented, 'uf_mcp_')) {
             return $this->authorizePat($presented);
         }
+        if (str_starts_with($presented, 'uf_oat_')) {
+            return $this->authorizeOAuth($presented);
+        }
 
         return $this->authorizeDevToken($presented);
     }
@@ -192,6 +197,39 @@ final class McpServer
             'kind' => 'pat',
             'user_id' => (string) $context['user_id'],
             'token_id' => isset($context['token_id']) ? (string) $context['token_id'] : null,
+            'oauth_token_id' => null,
+            'client_id' => null,
+            'client_name' => isset($context['client_name']) ? (string) $context['client_name'] : null,
+            'scopes' => is_array($context['scopes'] ?? null) ? array_values($context['scopes']) : [],
+        ];
+        return null;
+    }
+
+    /** @return array{0: int, 1: string, 2: string}|null */
+    private function authorizeOAuth(string $presented): ?array
+    {
+        if (($this->config['oauth_enabled'] ?? true) === false) {
+            return [503, 'mcp_oauth_disabled', 'MCP OAuth is disabled'];
+        }
+        $authenticate = $this->deps['authenticateOAuth'] ?? null;
+        if (!is_callable($authenticate)) {
+            return [503, 'mcp_auth_not_configured', 'MCP OAuth auth is not configured'];
+        }
+        try {
+            $context = $authenticate($presented);
+        } catch (Throwable $e) {
+            error_log('[MCP OAUTH AUTH] ' . $e->getMessage());
+            return [503, 'mcp_auth_unavailable', 'MCP OAuth auth is unavailable'];
+        }
+        if (!is_array($context) || empty($context['user_id'])) {
+            return [401, 'unauthorized', 'Invalid, expired, or revoked MCP OAuth token'];
+        }
+        $this->auth = [
+            'kind' => 'oauth',
+            'user_id' => (string) $context['user_id'],
+            'token_id' => null,
+            'oauth_token_id' => isset($context['oauth_token_id']) ? (string) $context['oauth_token_id'] : null,
+            'client_id' => isset($context['client_id']) ? (string) $context['client_id'] : null,
             'client_name' => isset($context['client_name']) ? (string) $context['client_name'] : null,
             'scopes' => is_array($context['scopes'] ?? null) ? array_values($context['scopes']) : [],
         ];
@@ -201,15 +239,13 @@ final class McpServer
     /** @return array{0: int, 1: string, 2: string}|null */
     private function authorizeDevToken(string $presented): ?array
     {
+        $expectedHash = strtolower(trim((string) ($this->config['dev_token_hash'] ?? '')));
+        if ($expectedHash === '' || !hash_equals($expectedHash, hash('sha256', $presented))) {
+            // Termasuk JWT login web: bukan kredensial MCP.
+            return [401, 'unauthorized', 'Invalid MCP bearer credential'];
+        }
         if (!$this->isDevEnv()) {
             return [503, 'mcp_dev_auth_forbidden', 'MCP dev auth is forbidden in production'];
-        }
-        $expectedHash = strtolower(trim((string) ($this->config['dev_token_hash'] ?? '')));
-        if ($expectedHash === '') {
-            return [401, 'unauthorized', 'Invalid MCP bearer credential'];
-        }
-        if (!hash_equals($expectedHash, hash('sha256', $presented))) {
-            return [401, 'unauthorized', 'Invalid MCP bearer credential'];
         }
         $expiresAt = (int) ($this->config['dev_token_expires_at'] ?? 0);
         if ($expiresAt <= 0 || $expiresAt < time()) {
@@ -223,6 +259,8 @@ final class McpServer
             'kind' => 'dev',
             'user_id' => null,
             'token_id' => null,
+            'oauth_token_id' => null,
+            'client_id' => null,
             'client_name' => 'dev-token',
             'scopes' => array_values($scopes),
         ];
@@ -249,7 +287,7 @@ final class McpServer
                 'title' => 'Underflow MCP',
                 'version' => self::VERSION,
             ],
-            'instructions' => 'Underflow MCP dev. Diagnostic tools need no data scope. Data tools need a personal access token: profile:read for get_my_profile, collab:read for collaboration tools, tasks:read for list_my_tasks. Results contain safe fields only.',
+            'instructions' => 'Underflow MCP. Diagnostic tools need no data scope. Data tools need an OAuth access token or personal access token: profile:read for get_my_profile, collab:read for collaboration tools, tasks:read for list_my_tasks. Results contain safe fields only.',
             'ttlMs' => 30000,
             'cacheScope' => 'private',
         ];
@@ -541,7 +579,7 @@ final class McpServer
         $userId = $this->auth['user_id'] ?? null;
         if (!is_string($userId) || $userId === '') {
             $this->audit($params, $headers, 'failure', 'profile_unavailable');
-            return $this->error($id, 403, -32001, 'A personal access token is required for profile data', 'profile_unavailable');
+            return $this->error($id, 403, -32001, 'A user token (OAuth or personal access token) is required for profile data', 'profile_unavailable');
         }
         $getMyProfile = $this->deps['getMyProfile'] ?? null;
         if (!is_callable($getMyProfile)) {
@@ -582,8 +620,8 @@ final class McpServer
         }
         $userId = $this->auth['user_id'] ?? null;
         if (!is_string($userId) || $userId === '') {
-            $this->audit($params, $headers, 'failure', 'pat_required');
-            return $this->error($id, 403, -32001, 'A personal access token is required for this tool', 'pat_required');
+            $this->audit($params, $headers, 'failure', 'user_token_required');
+            return $this->error($id, 403, -32001, 'A user token (OAuth or personal access token) is required for this tool', 'user_token_required');
         }
 
         [$normalized, $validationError] = $this->validateDataArgs($name, $arguments);
@@ -888,9 +926,13 @@ final class McpServer
             $audit([
                 'user_id' => $this->auth['user_id'] ?? null,
                 'token_id' => $this->auth['token_id'] ?? null,
-                'client_name' => is_string($clientInfo['name'] ?? null)
-                    ? $clientInfo['name']
-                    : ($this->auth['client_name'] ?? null),
+                'oauth_token_id' => $this->auth['oauth_token_id'] ?? null,
+                'oauth_client_id' => $this->auth['client_id'] ?? null,
+                'auth_kind' => $this->auth['kind'] ?? null,
+                // Nama client dari kredensial terverifikasi didahulukan
+                // daripada clientInfo yang dideklarasikan sendiri.
+                'client_name' => ($this->auth['client_name'] ?? null)
+                    ?? (is_string($clientInfo['name'] ?? null) ? $clientInfo['name'] : null),
                 'tool_name' => is_string($params['name'] ?? null) ? $params['name'] : 'unknown',
                 'scopes' => $this->scopes(),
                 'status' => $status,
@@ -933,7 +975,14 @@ final class McpServer
     {
         $headers = ['Content-Type' => 'application/json; charset=utf-8', 'Cache-Control' => 'no-store'];
         if ($httpStatus === 401) {
-            $headers['WWW-Authenticate'] = 'Bearer realm="underflow-mcp"';
+            $issuer = rtrim((string) ($this->config['issuer_url'] ?? ''), '/');
+            if ($issuer === '') {
+                $resource = rtrim((string) ($this->config['resource_url'] ?? 'http://127.0.0.1:8000/mcp'), '/');
+                $issuer = preg_replace('#/mcp$#', '', $resource) ?: $resource;
+            }
+            $headers['WWW-Authenticate'] = 'Bearer resource_metadata="'
+                . $issuer . '/.well-known/oauth-protected-resource/mcp", '
+                . 'scope="profile:read collab:read tasks:read offline_access"';
         }
         return [
             'httpStatus' => $httpStatus,

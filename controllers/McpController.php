@@ -5,6 +5,7 @@ declare(strict_types=1);
 require_once BASE_PATH . '/config/mcp.php';
 require_once BASE_PATH . '/mcp/McpServer.php';
 require_once BASE_PATH . '/services/McpTokenService.php';
+require_once BASE_PATH . '/services/McpOAuthService.php';
 require_once BASE_PATH . '/services/ProfileService.php';
 require_once BASE_PATH . '/services/CollaborationService.php';
 require_once BASE_PATH . '/services/PlannerService.php';
@@ -21,8 +22,11 @@ final class McpController
     public static function handle(array $params): void
     {
         $body = is_array($GLOBALS['body'] ?? null) ? $GLOBALS['body'] : [];
-        $server = new McpServer(mcpConfig(), [
+        $config = mcpConfig();
+        $oauth = new McpOAuthService($config);
+        $server = new McpServer($config, [
             'authenticatePat' => static fn (string $raw): ?array => McpTokenService::authenticate($raw),
+            'authenticateOAuth' => static fn (string $raw): ?array => $oauth->authenticateAccessToken($raw),
             'getMyProfile' => static fn (string $userId): ?array => ProfileService::getMyProfile($userId),
             'searchCollaborations' => static fn (string $userId, array $args): array => CollaborationService::search($userId, $args),
             'getCollaboration' => static fn (string $userId, string $id): ?array => CollaborationService::get($userId, $id),

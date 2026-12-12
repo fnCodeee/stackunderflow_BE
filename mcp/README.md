@@ -29,7 +29,37 @@ Endpoint `POST /mcp` stateless mengikuti arah MCP 2026-07-28: tanpa
 - Setiap `tools/call` dicatat di `mcp_audit_logs` tanpa payload.
 - JWT login web ditolak di `/mcp`. Token MCP juga bukan pengganti
   JWT login web.
-- OAuth publik, consent, dan write tools belum masuk slice ini.
+- Write tools belum masuk slice ini.
+
+## OAuth 2.1 untuk client MCP (Claude)
+
+Authorization server backend-native, ikut `MCP_ENABLED`
+(`MCP_OAUTH_ENABLED=0` untuk mematikannya saja):
+
+- Discovery: `GET /.well-known/oauth-protected-resource[/mcp]` dan
+  `GET /.well-known/oauth-authorization-server`. Request `/mcp` tanpa
+  auth membalas 401 dengan `WWW-Authenticate` berisi
+  `resource_metadata` dan scope
+  `profile:read collab:read tasks:read offline_access`.
+- Client dikenali lewat CIMD (client_id berupa URL https dokumen
+  metadata, di-fetch dengan guard SSRF dan di-cache) atau Dynamic
+  Client Registration `POST /oauth/register`. Redirect URI wajib
+  https atau http loopback; loopback cocok tanpa memedulikan port.
+- `GET /oauth/authorize` memvalidasi PKCE S256, scope, dan resource,
+  lalu redirect ke halaman consent frontend
+  (`MCP_CONSENT_URL?request_id=...`). Consent dibaca dan diputuskan
+  lewat `GET/POST /api/oauth/authorize/:requestId[/approve|/deny]`
+  dengan JWT login web. Approve boleh memberi subset scope.
+- `POST /oauth/token` (form) menukar code sekali pakai (5 menit)
+  jadi access token opaque 60 menit terikat audience resource MCP,
+  plus refresh token bila `offline_access` diberikan. Refresh
+  berotasi; token lama yang dipakai lagi mencabut seluruh family
+  (batas family 30 hari). `POST /oauth/revoke` mencabut token.
+- Aplikasi terhubung tampil di `GET /api/settings/mcp-connections`
+  dan bisa dicabut lewat `DELETE /api/settings/mcp-connections/:id`.
+- Code, token, client secret, dan request_id consent hanya disimpan
+  sebagai hash SHA-256. Audit `tools/call` mencatat client OAuth
+  tanpa payload.
 
 Tool diagnostik Fase 0 tetap ada:
 
@@ -42,6 +72,7 @@ Dari root repo backend:
 
 ```powershell
 php database/apply-one.php 20261212_mcp_pat_audit.sql
+php database/apply-one.php 20261212_mcp_oauth.sql
 ```
 
 Migration aditif dan idempotent. Menjalankannya lagi akan menjawab
@@ -54,9 +85,12 @@ Di `.env` lokal backend:
 ```env
 MCP_ENABLED=1
 MCP_PAT_ENABLED=1
+MCP_OAUTH_ENABLED=1
 MCP_WRITE_ENABLED=0
 MCP_SENSITIVE_TOOLS_ENABLED=0
+MCP_ISSUER_URL=http://127.0.0.1:8000
 MCP_RESOURCE_URL=http://127.0.0.1:8000/mcp
+MCP_CONSENT_URL=http://localhost:3000/oauth/consent
 ```
 
 Restart backend lokal setelah mengubah `.env`, karena env dibaca saat
@@ -89,7 +123,10 @@ protocolVersion, clientInfo, dan clientCapabilities.
 php scripts/test-mcp-fase0.php
 php scripts/test-mcp-fase1.php
 php scripts/test-mcp-collab-tasks.php
+php scripts/test-mcp-oauth.php
+php scripts/test-mcp-oauth-http.php
 ```
 
-Test Fase 1 dan collab/tasks memakai database lokal, membuat data
-sementara, lalu membersihkannya.
+Test Fase 1, collab/tasks, dan OAuth memakai database lokal, membuat
+data sementara, lalu membersihkannya. Test OAuth HTTP butuh backend
+lokal yang sedang jalan.
