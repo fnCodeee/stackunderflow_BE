@@ -19,7 +19,7 @@ require_once BASE_PATH . '/config/database.php';
 final class McpTokenService
 {
     public const PREFIX = 'uf_mcp_';
-    public const ALLOWED_SCOPES = ['profile:read'];
+    public const ALLOWED_SCOPES = ['profile:read', 'collab:read', 'tasks:read'];
     public const MAX_DAYS = 90;
 
     /**
@@ -161,7 +161,7 @@ final class McpTokenService
     }
 
     /**
-     * Scope hanya boleh dari allowlist Fase 1. Scope asing dibuang di
+     * Scope hanya boleh dari allowlist yang sudah dibuka. Scope asing dibuang di
      * service, dan controller menolak request yang memintanya.
      *
      * @param array<int, mixed> $scopes

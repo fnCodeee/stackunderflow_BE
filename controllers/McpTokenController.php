@@ -34,7 +34,7 @@ final class McpTokenController
             }
             foreach ($scopesInput as $scope) {
                 if (!is_string($scope) || !in_array($scope, McpTokenService::ALLOWED_SCOPES, true)) {
-                    Response::json(null, 400, 'Scope belum tersedia di Fase 1.', false, null, 'invalid_scopes');
+                    Response::json(null, 400, 'Scope belum tersedia.', false, null, 'invalid_scopes');
                 }
             }
             $scopes = McpTokenService::normalizeScopes($scopesInput);

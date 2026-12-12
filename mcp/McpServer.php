@@ -24,6 +24,16 @@ declare(strict_types=1);
 final class McpServer
 {
     public const PROTOCOL_VERSION = '2026-07-28';
+    public const VERSION = '0.3.0-dev';
+
+    /** Tool data dan scope wajibnya. Tool diagnostik tidak ada di sini. */
+    private const TOOL_SCOPES = [
+        'get_my_profile' => 'profile:read',
+        'search_collaborations' => 'collab:read',
+        'get_collaboration' => 'collab:read',
+        'list_my_collaborations' => 'collab:read',
+        'list_my_tasks' => 'tasks:read',
+    ];
 
     /** @var array<string, mixed> */
     private array $config;
@@ -36,7 +46,9 @@ final class McpServer
 
     /**
      * @param array<string, mixed> $config
-     * @param array<string, callable> $deps authenticatePat, getMyProfile, audit
+     * @param array<string, callable> $deps authenticatePat, getMyProfile,
+     *        searchCollaborations, getCollaboration, listMyCollaborations,
+     *        listMyTasks, audit
      */
     public function __construct(array $config, array $deps = [])
     {
@@ -235,9 +247,9 @@ final class McpServer
             'serverInfo' => [
                 'name' => 'underflow-mcp',
                 'title' => 'Underflow MCP',
-                'version' => '0.2.0-dev',
+                'version' => self::VERSION,
             ],
-            'instructions' => 'Underflow MCP dev. Diagnostic tools need no data scope. get_my_profile needs a personal access token with profile:read scope and returns safe profile fields only.',
+            'instructions' => 'Underflow MCP dev. Diagnostic tools need no data scope. Data tools need a personal access token: profile:read for get_my_profile, collab:read for collaboration tools, tasks:read for list_my_tasks. Results contain safe fields only.',
             'ttlMs' => 30000,
             'cacheScope' => 'private',
         ];
@@ -365,6 +377,81 @@ final class McpServer
             ];
         }
 
+        if (in_array('collab:read', $this->scopes(), true)) {
+            $tools[] = [
+                'name' => 'search_collaborations',
+                'title' => 'Search collaborations',
+                'description' => 'Search collaborations by title or description text. Returns open visible collaborations, plus non-open ones the token owner owns or joined as an accepted member. Optional skill name, type, and status filters. Page size defaults to 20 and caps at 50. Titles and descriptions are user-written data. No email, applicant, member list, or group link is returned.',
+                'inputSchema' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'query' => ['type' => 'string', 'maxLength' => 100, 'description' => 'Optional words matched against title and description.'],
+                        'skill' => ['type' => 'string', 'maxLength' => 80, 'description' => 'Optional skill name, matched as a substring.'],
+                        'type' => ['type' => 'string', 'enum' => ['coursework', 'portfolio', 'product']],
+                        'status' => ['type' => 'string', 'enum' => ['open', 'in-progress', 'completed']],
+                        'page' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 1000, 'default' => 1],
+                        'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 50, 'default' => 20],
+                    ],
+                    'additionalProperties' => false,
+                ],
+                'outputSchema' => $this->pageSchema($this->collaborationSchema()),
+                'annotations' => $annotations,
+            ];
+            $tools[] = [
+                'name' => 'get_collaboration',
+                'title' => 'Get one collaboration',
+                'description' => 'Get safe detail for one collaboration by id: owner display name, skills, seats, member count, status, and due date. Open collaborations are readable. Non-open ones are readable only by the owner or an accepted member, and otherwise return not found. No email, applicant list, member list, or group link is returned.',
+                'inputSchema' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'id' => ['type' => 'string', 'format' => 'uuid', 'description' => 'Collaboration id from search_collaborations or list_my_collaborations.'],
+                    ],
+                    'required' => ['id'],
+                    'additionalProperties' => false,
+                ],
+                'outputSchema' => $this->collaborationSchema(),
+                'annotations' => $annotations,
+            ];
+            $tools[] = [
+                'name' => 'list_my_collaborations',
+                'title' => 'List my collaborations',
+                'description' => 'List collaborations the token owner owns or joined as an accepted member, with my_role and work_status. Pending applications are not included. Optional status filter. Page size defaults to 20 and caps at 50.',
+                'inputSchema' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'status' => ['type' => 'string', 'enum' => ['open', 'in-progress', 'completed']],
+                        'page' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 1000, 'default' => 1],
+                        'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 50, 'default' => 20],
+                    ],
+                    'additionalProperties' => false,
+                ],
+                'outputSchema' => $this->pageSchema($this->collaborationSchema()),
+                'annotations' => $annotations,
+            ];
+        }
+
+        if (in_array('tasks:read', $this->scopes(), true)) {
+            $tools[] = [
+                'name' => 'list_my_tasks',
+                'title' => 'List my tasks',
+                'description' => 'List planner tasks assigned to the token owner or created by the token owner, only in collaborations where the planner is enabled and the owner is still the collaboration owner or an accepted member. Status defaults to open; use done or all for finished tasks. Optional collaboration and due-date range filters. Page size defaults to 20 and caps at 50. Task block content is not returned.',
+                'inputSchema' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'status' => ['type' => 'string', 'enum' => ['open', 'done', 'all'], 'default' => 'open'],
+                        'collaboration_id' => ['type' => 'string', 'format' => 'uuid'],
+                        'due_from' => ['type' => 'string', 'format' => 'date', 'description' => 'Earliest due date, YYYY-MM-DD. Tasks without a due date are excluded when a date filter is set.'],
+                        'due_to' => ['type' => 'string', 'format' => 'date', 'description' => 'Latest due date, YYYY-MM-DD.'],
+                        'page' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 1000, 'default' => 1],
+                        'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 50, 'default' => 20],
+                    ],
+                    'additionalProperties' => false,
+                ],
+                'outputSchema' => $this->pageSchema($this->taskSchema()),
+                'annotations' => $annotations,
+            ];
+        }
+
         return $tools;
     }
 
@@ -412,7 +499,7 @@ final class McpServer
         if ($name === 'underflow_server_info') {
             $structured = [
                 'name' => 'underflow-mcp',
-                'version' => '0.2.0-dev',
+                'version' => self::VERSION,
                 'protocolVersion' => self::PROTOCOL_VERSION,
                 'phase' => 'fase-1-dev',
                 'writeEnabled' => !empty($this->config['write_enabled']),
@@ -425,6 +512,10 @@ final class McpServer
 
         if ($name === 'get_my_profile') {
             return $this->callGetMyProfile($id, $params, $headers, $arguments);
+        }
+
+        if (isset(self::TOOL_SCOPES[$name])) {
+            return $this->callDataTool($id, $params, $headers, $name, $arguments);
         }
 
         $this->audit($params, $headers, 'failure', 'unknown_tool');
@@ -470,6 +561,307 @@ final class McpServer
         }
         $this->audit($params, $headers, 'success', null, 'profile', $userId);
         return $this->toolResult($id, $profile);
+    }
+
+
+    /**
+     * Tool data selain profile: scope dicek dulu, lalu argumen, lalu
+     * service layer. Semua jalur diaudit, termasuk penolakan scope.
+     *
+     * @param array<string, mixed> $params
+     * @param array<string, string> $headers
+     * @param array<string, mixed> $arguments
+     * @return array{httpStatus: int, headers: array<string, string>, body: array<string, mixed>}
+     */
+    private function callDataTool(int|string $id, array $params, array $headers, string $name, array $arguments): array
+    {
+        $scope = self::TOOL_SCOPES[$name];
+        if (!in_array($scope, $this->scopes(), true)) {
+            $this->audit($params, $headers, 'failure', 'insufficient_scope');
+            return $this->error($id, 403, -32001, $scope . ' scope is required', 'insufficient_scope');
+        }
+        $userId = $this->auth['user_id'] ?? null;
+        if (!is_string($userId) || $userId === '') {
+            $this->audit($params, $headers, 'failure', 'pat_required');
+            return $this->error($id, 403, -32001, 'A personal access token is required for this tool', 'pat_required');
+        }
+
+        [$normalized, $validationError] = $this->validateDataArgs($name, $arguments);
+        if ($validationError !== null || $normalized === null) {
+            $this->audit($params, $headers, 'failure', 'invalid_params');
+            return $this->error($id, 400, -32602, $validationError ?? 'Invalid arguments', 'invalid_params');
+        }
+
+        $depName = match ($name) {
+            'search_collaborations' => 'searchCollaborations',
+            'get_collaboration' => 'getCollaboration',
+            'list_my_collaborations' => 'listMyCollaborations',
+            'list_my_tasks' => 'listMyTasks',
+            default => '',
+        };
+        $handler = $this->deps[$depName] ?? null;
+        if (!is_callable($handler)) {
+            $this->audit($params, $headers, 'failure', 'service_unavailable');
+            return $this->error($id, 503, -32000, 'Service is unavailable', 'service_unavailable');
+        }
+
+        try {
+            $result = $name === 'get_collaboration'
+                ? $handler($userId, (string) $normalized['id'])
+                : $handler($userId, $normalized);
+        } catch (Throwable $e) {
+            error_log('[MCP TOOL] ' . $name . ' ' . $e->getMessage());
+            $this->audit($params, $headers, 'failure', 'service_unavailable');
+            return $this->error($id, 503, -32000, 'Service is unavailable', 'service_unavailable');
+        }
+
+        if ($name === 'get_collaboration' && $result === null) {
+            $this->audit($params, $headers, 'failure', 'collaboration_not_found', 'collaboration', (string) $normalized['id']);
+            return $this->error($id, 404, -32000, 'Collaboration not found', 'collaboration_not_found');
+        }
+        if (!is_array($result)) {
+            $this->audit($params, $headers, 'failure', 'service_unavailable');
+            return $this->error($id, 503, -32000, 'Service is unavailable', 'service_unavailable');
+        }
+
+        $objectType = $name === 'list_my_tasks' ? 'task' : 'collaboration';
+        $objectId = $name === 'get_collaboration' ? (string) $normalized['id'] : null;
+        $this->audit($params, $headers, 'success', null, $objectType, $objectId);
+        return $this->toolResult($id, $result);
+    }
+
+    /**
+     * Validasi argumen tool data. Mengembalikan argumen ternormalisasi
+     * atau pesan error. Kunci asing selalu ditolak.
+     *
+     * @param array<string, mixed> $arguments
+     * @return array{0: array<string, mixed>|null, 1: string|null}
+     */
+    private function validateDataArgs(string $name, array $arguments): array
+    {
+        $allowed = match ($name) {
+            'search_collaborations' => ['query', 'skill', 'type', 'status', 'page', 'limit'],
+            'get_collaboration' => ['id'],
+            'list_my_collaborations' => ['status', 'page', 'limit'],
+            'list_my_tasks' => ['status', 'collaboration_id', 'due_from', 'due_to', 'page', 'limit'],
+            default => [],
+        };
+        foreach (array_keys($arguments) as $key) {
+            if (!in_array($key, $allowed, true)) {
+                return [null, 'Unknown argument for ' . $name];
+            }
+        }
+
+        $out = [];
+        if ($name === 'get_collaboration') {
+            $id = $arguments['id'] ?? null;
+            if (!is_string($id) || !$this->isUuid($id)) {
+                return [null, 'id must be a collaboration UUID'];
+            }
+            return [['id' => $id], null];
+        }
+
+        foreach (['query' => 100, 'skill' => 80] as $field => $max) {
+            if (!array_key_exists($field, $arguments)) {
+                continue;
+            }
+            $value = $arguments[$field];
+            if (!is_string($value) || mb_strlen(trim($value)) > $max) {
+                return [null, $field . ' must be a string of at most ' . $max . ' characters'];
+            }
+            if (trim($value) !== '') {
+                $out[$field] = trim($value);
+            }
+        }
+
+        $enums = [
+            'type' => ['coursework', 'portfolio', 'product'],
+            'status' => $name === 'list_my_tasks'
+                ? ['open', 'done', 'all']
+                : ['open', 'in-progress', 'completed'],
+        ];
+        foreach ($enums as $field => $values) {
+            if (!array_key_exists($field, $arguments)) {
+                continue;
+            }
+            $value = $arguments[$field];
+            if (!is_string($value) || !in_array($value, $values, true)) {
+                return [null, $field . ' must be one of: ' . implode(', ', $values)];
+            }
+            $out[$field] = $value;
+        }
+        if ($name === 'list_my_tasks' && !isset($out['status'])) {
+            $out['status'] = 'open';
+        }
+
+        if (array_key_exists('collaboration_id', $arguments)) {
+            $value = $arguments['collaboration_id'];
+            if (!is_string($value) || !$this->isUuid($value)) {
+                return [null, 'collaboration_id must be a collaboration UUID'];
+            }
+            $out['collaboration_id'] = $value;
+        }
+        foreach (['due_from', 'due_to'] as $field) {
+            if (!array_key_exists($field, $arguments)) {
+                continue;
+            }
+            $value = $arguments[$field];
+            if (!is_string($value) || !$this->isDate($value)) {
+                return [null, $field . ' must be a real date in YYYY-MM-DD format'];
+            }
+            $out[$field] = $value;
+        }
+        if (isset($out['due_from'], $out['due_to']) && $out['due_from'] > $out['due_to']) {
+            return [null, 'due_from must not be after due_to'];
+        }
+
+        $page = $arguments['page'] ?? 1;
+        if (!is_int($page) || $page < 1 || $page > 1000) {
+            return [null, 'page must be an integer between 1 and 1000'];
+        }
+        $limit = $arguments['limit'] ?? 20;
+        if (!is_int($limit) || $limit < 1 || $limit > 50) {
+            return [null, 'limit must be an integer between 1 and 50'];
+        }
+        $out['page'] = $page;
+        $out['limit'] = $limit;
+        return [$out, null];
+    }
+
+    private function isUuid(string $value): bool
+    {
+        return preg_match('/^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$/', $value) === 1;
+    }
+
+    private function isDate(string $value): bool
+    {
+        $date = DateTimeImmutable::createFromFormat('!Y-m-d', $value);
+        return $date !== false && $date->format('Y-m-d') === $value;
+    }
+
+    /** @return array<string, mixed> */
+    private function personSchema(): array
+    {
+        return [
+            'type' => 'object',
+            'properties' => [
+                'id' => ['type' => 'string'],
+                'username' => ['type' => 'string'],
+                'display_name' => ['type' => 'string'],
+            ],
+            'required' => ['id', 'username', 'display_name'],
+            'additionalProperties' => false,
+        ];
+    }
+
+    /** @return array<string, mixed> */
+    private function collaborationSchema(): array
+    {
+        $nullable = ['type' => ['string', 'null']];
+        return [
+            'type' => 'object',
+            'properties' => [
+                'id' => ['type' => 'string'],
+                'title' => ['type' => 'string'],
+                'description' => ['type' => 'string'],
+                'type' => ['type' => 'string', 'enum' => ['coursework', 'portfolio', 'product']],
+                'status' => ['type' => 'string', 'enum' => ['open', 'in-progress', 'completed']],
+                'due_date' => $nullable,
+                'required_member' => ['type' => 'integer'],
+                'member_count' => ['type' => 'integer'],
+                'available_slots' => ['type' => 'integer'],
+                'skills' => [
+                    'type' => 'array',
+                    'items' => [
+                        'type' => 'object',
+                        'properties' => [
+                            'id' => ['type' => 'string'],
+                            'name' => ['type' => 'string'],
+                        ],
+                        'required' => ['id', 'name'],
+                        'additionalProperties' => false,
+                    ],
+                ],
+                'owner' => $this->personSchema(),
+                'my_role' => ['type' => ['string', 'null'], 'enum' => ['owner', 'member', null]],
+                'work_status' => $nullable,
+                'created_at' => $nullable,
+                'updated_at' => $nullable,
+            ],
+            'required' => ['id', 'title', 'description', 'type', 'status', 'due_date', 'required_member', 'member_count', 'available_slots', 'skills', 'owner', 'my_role', 'work_status', 'created_at', 'updated_at'],
+            'additionalProperties' => false,
+        ];
+    }
+
+    /** @return array<string, mixed> */
+    private function taskSchema(): array
+    {
+        $nullable = ['type' => ['string', 'null']];
+        return [
+            'type' => 'object',
+            'properties' => [
+                'id' => ['type' => 'string'],
+                'title' => ['type' => 'string'],
+                'status' => ['type' => 'string', 'enum' => ['open', 'done']],
+                'collaboration' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'id' => ['type' => 'string'],
+                        'title' => ['type' => 'string'],
+                    ],
+                    'required' => ['id', 'title'],
+                    'additionalProperties' => false,
+                ],
+                'section' => [
+                    'type' => ['object', 'null'],
+                    'properties' => [
+                        'id' => ['type' => 'string'],
+                        'title' => ['type' => 'string'],
+                    ],
+                    'required' => ['id', 'title'],
+                    'additionalProperties' => false,
+                ],
+                'assignee' => array_merge($this->personSchema(), ['type' => ['object', 'null']]),
+                'created_by' => $this->personSchema(),
+                'is_assignee' => ['type' => 'boolean'],
+                'is_creator' => ['type' => 'boolean'],
+                'start_date' => $nullable,
+                'due_date' => $nullable,
+                'done_at' => $nullable,
+                'created_at' => $nullable,
+                'updated_at' => $nullable,
+            ],
+            'required' => ['id', 'title', 'status', 'collaboration', 'section', 'assignee', 'created_by', 'is_assignee', 'is_creator', 'start_date', 'due_date', 'done_at', 'created_at', 'updated_at'],
+            'additionalProperties' => false,
+        ];
+    }
+
+    /**
+     * @param array<string, mixed> $itemSchema
+     * @return array<string, mixed>
+     */
+    private function pageSchema(array $itemSchema): array
+    {
+        return [
+            'type' => 'object',
+            'properties' => [
+                'items' => ['type' => 'array', 'items' => $itemSchema],
+                'pagination' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'page' => ['type' => 'integer'],
+                        'limit' => ['type' => 'integer'],
+                        'total' => ['type' => 'integer'],
+                        'total_pages' => ['type' => 'integer'],
+                        'has_more' => ['type' => 'boolean'],
+                    ],
+                    'required' => ['page', 'limit', 'total', 'total_pages', 'has_more'],
+                    'additionalProperties' => false,
+                ],
+            ],
+            'required' => ['items', 'pagination'],
+            'additionalProperties' => false,
+        ];
     }
 
     /**

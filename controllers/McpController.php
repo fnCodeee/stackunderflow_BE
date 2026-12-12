@@ -6,12 +6,14 @@ require_once BASE_PATH . '/config/mcp.php';
 require_once BASE_PATH . '/mcp/McpServer.php';
 require_once BASE_PATH . '/services/McpTokenService.php';
 require_once BASE_PATH . '/services/ProfileService.php';
+require_once BASE_PATH . '/services/CollaborationService.php';
+require_once BASE_PATH . '/services/PlannerService.php';
 require_once BASE_PATH . '/services/McpAuditService.php';
 
 /**
  * Adapter HTTP tipis untuk McpServer.
- * Logika protokol ada di mcp/McpServer.php. Dependency PAT, profile,
- * dan audit disuntikkan dari service layer di sini.
+ * Logika protokol ada di mcp/McpServer.php. Dependency PAT, profile, collaboration,
+ * planner, dan audit disuntikkan dari service layer di sini.
  */
 final class McpController
 {
@@ -22,6 +24,10 @@ final class McpController
         $server = new McpServer(mcpConfig(), [
             'authenticatePat' => static fn (string $raw): ?array => McpTokenService::authenticate($raw),
             'getMyProfile' => static fn (string $userId): ?array => ProfileService::getMyProfile($userId),
+            'searchCollaborations' => static fn (string $userId, array $args): array => CollaborationService::search($userId, $args),
+            'getCollaboration' => static fn (string $userId, string $id): ?array => CollaborationService::get($userId, $id),
+            'listMyCollaborations' => static fn (string $userId, array $args): array => CollaborationService::listMine($userId, $args),
+            'listMyTasks' => static fn (string $userId, array $args): array => PlannerService::listMyTasks($userId, $args),
             'audit' => static function (array $entry): void {
                 McpAuditService::log($entry);
             },

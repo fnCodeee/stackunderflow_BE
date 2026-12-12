@@ -4,21 +4,32 @@ Endpoint `POST /mcp` stateless mengikuti arah MCP 2026-07-28: tanpa
 `initialize`, tanpa session, `server/discover`, `tools/list`, dan
 `tools/call`.
 
-## Fase 1 slice pertama
+## Fase 1 read-only
 
 - Personal access token database berawalan `uf_mcp_`, dibuat dari
   Settings -> Account -> MCP access tokens.
 - Database hanya menyimpan hash SHA-256, prefix, scope, expiry, dan
   status revoke. Token mentah hanya ditampilkan sekali saat dibuat.
-- Scope yang tersedia baru `profile:read`.
-- Tool data pertama `get_my_profile`: username, full name, bio,
-  profile detail, photo URL, skills, dan social links publik.
-  Email, role, dan field internal tidak dikirim.
+- Scope yang tersedia: `profile:read`, `collab:read`, dan `tasks:read`.
+  Token lama hanya punya scope yang dipilih saat token dibuat. Buat token
+  baru kalau butuh scope tambahan.
+- `get_my_profile` (`profile:read`): username, full name, bio, profile
+  detail, photo URL, skills, dan social links publik. Email, role, dan
+  field internal tidak dikirim.
+- `search_collaborations`, `get_collaboration`, dan
+  `list_my_collaborations` (`collab:read`): collaboration open yang
+  visible, ditambah collaboration non-open yang user miliki atau ikuti
+  sebagai accepted member. `list_my_collaborations` tidak memasukkan
+  aplikasi pending. Email, applicant, daftar member, dan
+  `communication_url` tidak dikirim.
+- `list_my_tasks` (`tasks:read`): task yang di-assign ke user atau
+  dibuat user, hanya di planner aktif yang masih bisa user akses sebagai
+  owner atau accepted member. Defaultnya task open. Isi blok task tidak
+  dikirim.
 - Setiap `tools/call` dicatat di `mcp_audit_logs` tanpa payload.
 - JWT login web ditolak di `/mcp`. Token MCP juga bukan pengganti
   JWT login web.
-- OAuth publik, consent, collaboration/task tools, dan write tools
-  belum masuk slice ini.
+- OAuth publik, consent, dan write tools belum masuk slice ini.
 
 Tool diagnostik Fase 0 tetap ada:
 
@@ -61,8 +72,7 @@ MCP_DEV_TOKEN_EXPIRES_AT=<unix-timestamp>
 MCP_DEV_SCOPES=mcp:dev
 ```
 
-Token dev tidak punya user, jadi tidak bisa memanggil
-`get_my_profile`.
+Token dev tidak punya user, jadi tidak bisa memanggil tool data.
 
 ## Contoh request
 
@@ -78,7 +88,8 @@ protocolVersion, clientInfo, dan clientCapabilities.
 ```powershell
 php scripts/test-mcp-fase0.php
 php scripts/test-mcp-fase1.php
+php scripts/test-mcp-collab-tasks.php
 ```
 
-Test Fase 1 memakai database lokal, membuat user/profile/token
+Test Fase 1 dan collab/tasks memakai database lokal, membuat data
 sementara, lalu membersihkannya.
