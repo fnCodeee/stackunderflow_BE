@@ -6,6 +6,10 @@ declare(strict_types=1);
  * services/PlannerService.php
  * Service layer planner untuk tool MCP read-only.
  *
+ * listMembers hanya untuk owner atau accepted member collaboration.
+ * Yang keluar identitas publik member, job role, dan role planner
+ * (owner/pm/member); email dan field internal tidak dikirim.
+ *
  * listMyTasks berarti task yang di-assign ke user ATAU dibuat user,
  * di collaboration yang planner-nya aktif dan user masih owner atau
  * accepted member di sana. Task di board yang aksesnya sudah hilang
@@ -17,6 +21,9 @@ declare(strict_types=1);
 
 require_once BASE_PATH . '/config/database.php';
 require_once BASE_PATH . '/services/CollaborationService.php';
+require_once BASE_PATH . '/mcp/McpDomainException.php';
+require_once BASE_PATH . '/models/CollabModel.php';
+require_once BASE_PATH . '/models/PlannerModel.php';
 
 final class PlannerService
 {
@@ -107,6 +114,71 @@ final class PlannerService
         return [
             'items' => $items,
             'pagination' => CollaborationService::pagination($page, $limit, $total),
+        ];
+    }
+
+
+    /**
+     * Member planner satu collaboration beserta role-nya.
+     * Planner yang belum aktif tetap dilaporkan planner_enabled=false
+     * supaya client bisa menjelaskan kenapa role belum bisa diubah.
+     *
+     * @param array<string, mixed> $args collaboration_id
+     * @return array<string, mixed>
+     */
+    public static function listMembers(string $userId, array $args): array
+    {
+        $collabId = (string) ($args['collaboration_id'] ?? '');
+        $stmt = getDB()->prepare(
+            'SELECT id, user_id, title, planner_enabled
+             FROM collaborations
+             WHERE id = ? AND deleted_at IS NULL AND moderation_state = ?
+             LIMIT 1'
+        );
+        $stmt->execute([$collabId, 'visible']);
+        $collab = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!is_array($collab)) {
+            throw new McpDomainException(404, 'collaboration_not_found', 'Collaboration not found');
+        }
+        $ownerId = (string) $collab['user_id'];
+        $isOwner = $ownerId === $userId;
+        if (!$isOwner && !CollabModel::isMember($collabId, $userId)) {
+            throw new McpDomainException(403, 'not_a_member', 'You are not a member of this project');
+        }
+
+        $rolesMap = PlannerModel::rolesMap($collabId);
+        $members = [];
+        $myRole = 'member';
+        foreach (PlannerModel::members($collabId, $ownerId) as $row) {
+            $id = (string) $row['id'];
+            $role = 'member';
+            if ($id === $ownerId) {
+                $role = 'owner';
+            } elseif (($rolesMap[$id] ?? null) === 'pm') {
+                $role = 'pm';
+            }
+            if ($id === $userId) {
+                $myRole = $role;
+            }
+            $members[] = [
+                'id' => $id,
+                'username' => (string) ($row['username'] ?? ''),
+                'display_name' => self::displayName($row['full_name'] ?? null, $row['username'] ?? null),
+                'photo_url' => (string) ($row['photo_profile_url'] ?? ''),
+                'job_role' => (string) ($row['job_role'] ?? ''),
+                'role' => $role,
+                'is_me' => $id === $userId,
+            ];
+        }
+
+        return [
+            'collaboration' => [
+                'id' => $collabId,
+                'title' => (string) $collab['title'],
+            ],
+            'planner_enabled' => (int) ($collab['planner_enabled'] ?? 0) === 1,
+            'my_role' => $myRole,
+            'members' => $members,
         ];
     }
 

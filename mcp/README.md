@@ -33,6 +33,10 @@ session.
   dibuat user, hanya di planner aktif yang masih bisa user akses sebagai
   owner atau accepted member. Defaultnya task open. Isi blok task tidak
   dikirim.
+- `list_planner_members` (`tasks:read`): owner dan accepted member satu
+  collaboration beserta role planner `owner`/`pm`/`member`, hanya untuk
+  owner atau accepted member collaboration itu. Email tidak dikirim.
+  Planner yang belum aktif dilaporkan `planner_enabled: false`.
 - Setiap `tools/call` dicatat di `mcp_audit_logs` tanpa payload.
 - JWT login web ditolak di `/mcp`. Token MCP juga bukan pengganti
   JWT login web.
@@ -41,7 +45,7 @@ session.
   koneksi OAuth lama tidak otomatis mendapat scope baru; buat token baru
   atau reconnect dan setujui consent baru.
 - Tool tulis (`create_task`, `update_task`, `complete_task`,
-  `reopen_task`, `create_collaboration`, `create_post`,
+  `reopen_task`, `set_planner_member_role`, `create_collaboration`, `create_post`,
   `apply_to_collaboration`) hanya tampil dan jalan bila
   `MCP_WRITE_ENABLED=1`. Panggilan tanpa `confirm=true` mengembalikan
   preview `confirmation_required` tanpa mengubah data; ulangi persis
@@ -53,6 +57,11 @@ session.
   owner/PM boleh assign orang lain; judul/deskripsi hanya creator atau
   owner; tanggal/selesai hanya assignee, owner, atau PM. Planner harus
   aktif dan assignee harus owner atau accepted member.
+- `set_planner_member_role` (`tasks:write`, scope lama yang sama) hanya
+  untuk owner collaboration: target accepted member bisa diubah jadi
+  `pm` atau kembali `member`, planner harus aktif, dan role owner tidak
+  bisa diubah. Preview, confirm, idempotency, dan audit sama seperti
+  tool tulis lain.
 - `create_collaboration` dan `create_post` publish-first lalu masuk
   antrean AI moderator, sama seperti jalur web. `apply_to_collaboration`
   hasilnya pending, tidak pernah auto-accept.

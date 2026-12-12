@@ -21,7 +21,8 @@ declare(strict_types=1);
  *   assign ke orang lain; judul/deskripsi hanya creator atau owner;
  *   assignee hanya owner/PM; tanggal dan selesai hanya assignee,
  *   owner, atau PM. Planner harus aktif, assignee harus owner atau
- *   accepted member.
+ *   accepted member. Role planner member/pm hanya owner yang boleh
+ *   mengubah; role owner tidak bisa diubah lewat MCP.
  * - Collaboration dan post dibuat publish-first lalu diantrekan ke
  *   AI moderator, sama seperti jalur web.
  * - Apply tidak pernah auto-accept: hasilnya pending, inbox dan
@@ -78,6 +79,7 @@ final class McpWriteService
             'update_task' => self::prepareUpdateTask($userId, $args)['summary'],
             'complete_task' => self::prepareSetTaskDone($userId, $args, true)['summary'],
             'reopen_task' => self::prepareSetTaskDone($userId, $args, false)['summary'],
+            'set_planner_member_role' => self::prepareSetPlannerMemberRole($userId, $args)['summary'],
             'create_collaboration' => self::prepareCreateCollaboration($userId, $args)['summary'],
             'create_post' => self::prepareCreatePost($userId, $args)['summary'],
             'apply_to_collaboration' => self::prepareApply($userId, $args)['summary'],
@@ -149,6 +151,7 @@ final class McpWriteService
                 'update_task' => self::executeUpdateTask($userId, $args),
                 'complete_task' => self::executeSetTaskDone($userId, $args, true),
                 'reopen_task' => self::executeSetTaskDone($userId, $args, false),
+                'set_planner_member_role' => self::executeSetPlannerMemberRole($userId, $args),
                 'create_collaboration' => self::executeCreateCollaboration($userId, $args),
                 'create_post' => self::executeCreatePost($userId, $args),
                 'apply_to_collaboration' => self::executeApply($userId, $args),
@@ -527,6 +530,108 @@ final class McpWriteService
             'already_in_state' => $already,
             'task' => self::presentTask($task, $userId, (string) $access['collab']['title']),
             '_audit' => ['object_type' => 'task', 'object_id' => (string) $task['id']],
+        ];
+    }
+
+    // ── set_planner_member_role ───────────────────────────────────────
+
+    /**
+     * Validasi ganti role planner. Hanya owner collaboration, planner
+     * harus aktif, target harus accepted member, dan owner immutable.
+     *
+     * @param array<string, mixed> $args
+     * @return array{summary: array<string, mixed>, access: array<string, mixed>, member: array<string, mixed>, current_role: string, new_role: string}
+     */
+    private static function prepareSetPlannerMemberRole(string $userId, array $args): array
+    {
+        $access = self::plannerAccess((string) $args['collaboration_id'], $userId);
+        self::requirePlannerEnabled($access);
+        if (!$access['isOwner']) {
+            throw new McpDomainException(403, 'role_forbidden', 'Only the collaboration owner can change planner member roles');
+        }
+        $targetId = (string) $args['user_id'];
+        $newRole = (string) $args['role'];
+        if ($targetId === (string) $access['collab']['user_id']) {
+            throw new McpDomainException(400, 'owner_role_immutable', 'The collaboration owner role cannot be changed');
+        }
+        if (!CollabModel::isMember((string) $access['collab']['id'], $targetId)) {
+            throw new McpDomainException(400, 'member_not_found', 'That user is not an accepted member of this project');
+        }
+
+        $member = null;
+        foreach (PlannerModel::members((string) $access['collab']['id'], (string) $access['collab']['user_id']) as $row) {
+            if ((string) $row['id'] === $targetId) {
+                $member = $row;
+                break;
+            }
+        }
+        if ($member === null) {
+            throw new McpDomainException(400, 'member_not_found', 'That user is not an accepted member of this project');
+        }
+        $currentRole = (PlannerModel::rolesMap((string) $access['collab']['id'])[$targetId] ?? null) === 'pm'
+            ? 'pm'
+            : 'member';
+        $presentedMember = self::presentPlannerMember($member, $currentRole);
+
+        return [
+            'access' => $access,
+            'member' => $presentedMember,
+            'current_role' => $currentRole,
+            'new_role' => $newRole,
+            'summary' => [
+                'action' => 'set_planner_member_role',
+                'collaboration' => [
+                    'id' => (string) $access['collab']['id'],
+                    'title' => (string) $access['collab']['title'],
+                ],
+                'member' => $presentedMember,
+                'current_role' => $currentRole,
+                'new_role' => $newRole,
+                'changed' => $currentRole !== $newRole,
+                '_audit' => ['object_type' => 'planner_member', 'object_id' => $targetId],
+            ],
+        ];
+    }
+
+    /** @param array<string, mixed> $args @return array<string, mixed> */
+    private static function executeSetPlannerMemberRole(string $userId, array $args): array
+    {
+        $prepared = self::prepareSetPlannerMemberRole($userId, $args);
+        $access = $prepared['access'];
+        $targetId = (string) $args['user_id'];
+        $newRole = $prepared['new_role'];
+        PlannerModel::setRole(
+            (string) $access['collab']['id'],
+            $targetId,
+            $newRole === 'pm' ? 'pm' : null
+        );
+        $member = $prepared['member'];
+        $member['role'] = $newRole;
+        return [
+            'status' => 'updated',
+            'collaboration' => [
+                'id' => (string) $access['collab']['id'],
+                'title' => (string) $access['collab']['title'],
+            ],
+            'member' => $member,
+            'previous_role' => $prepared['current_role'],
+            'role' => $newRole,
+            'changed' => $prepared['current_role'] !== $newRole,
+            '_audit' => ['object_type' => 'planner_member', 'object_id' => $targetId],
+        ];
+    }
+
+    /** @param array<string, mixed> $row @return array<string, mixed> */
+    private static function presentPlannerMember(array $row, string $role): array
+    {
+        $name = trim((string) ($row['full_name'] ?? ''));
+        return [
+            'id' => (string) $row['id'],
+            'username' => (string) ($row['username'] ?? ''),
+            'display_name' => $name !== '' ? $name : (string) ($row['username'] ?? ''),
+            'photo_url' => (string) ($row['photo_profile_url'] ?? ''),
+            'job_role' => (string) ($row['job_role'] ?? ''),
+            'role' => $role,
         ];
     }
 

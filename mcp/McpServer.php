@@ -67,10 +67,12 @@ final class McpServer
         'get_collaboration' => 'collab:read',
         'list_my_collaborations' => 'collab:read',
         'list_my_tasks' => 'tasks:read',
+        'list_planner_members' => 'tasks:read',
         'create_task' => 'tasks:write',
         'update_task' => 'tasks:write',
         'complete_task' => 'tasks:write',
         'reopen_task' => 'tasks:write',
+        'set_planner_member_role' => 'tasks:write',
         'create_collaboration' => 'collab:write',
         'create_post' => 'posts:write',
         'apply_to_collaboration' => 'applications:write',
@@ -80,7 +82,7 @@ final class McpServer
 
     /** Tool tulis: butuh MCP_WRITE_ENABLED selain scope-nya. */
     private const WRITE_TOOLS = [
-        'create_task', 'update_task', 'complete_task', 'reopen_task',
+        'create_task', 'update_task', 'complete_task', 'reopen_task', 'set_planner_member_role',
         'create_collaboration', 'create_post', 'apply_to_collaboration',
     ];
 
@@ -106,7 +108,7 @@ final class McpServer
      * @param array<string, mixed> $config
      * @param array<string, callable> $deps authenticatePat, authenticateOAuth, getMyProfile,
      *        searchCollaborations, getCollaboration, listMyCollaborations,
-     *        listMyTasks, writeTool, listApplicants, getApplicant, audit
+     *        listMyTasks, listPlannerMembers, writeTool, listApplicants, getApplicant, audit
      */
     public function __construct(array $config, array $deps = [])
     {
@@ -668,7 +670,7 @@ final class McpServer
 
     private function instructions(): string
     {
-        return 'Underflow MCP. Diagnostic tools need no data scope. Read tools need profile:read, collab:read, or tasks:read. Write tools need tasks:write, collab:write, posts:write, or applications:write plus the server write flag; they first return a confirmation_required preview and only change data when repeated with confirm=true and the same idempotency_key. Applicant tools need applicants:read plus the sensitive-tools flag and only work for the collaboration owner. Results contain safe fields only.';
+        return 'Underflow MCP. Diagnostic tools need no data scope. Read tools need profile:read, collab:read, or tasks:read; planner member roles are listed with tasks:read and changed only by the collaboration owner with tasks:write. Write tools need tasks:write, collab:write, posts:write, or applications:write plus the server write flag; they first return a confirmation_required preview and only change data when repeated with confirm=true and the same idempotency_key. Applicant tools need applicants:read plus the sensitive-tools flag and only work for the collaboration owner. Results contain safe fields only.';
     }
 
     /** @return array<string, mixed> */
@@ -870,6 +872,56 @@ final class McpServer
                 'outputSchema' => $this->pageSchema($this->taskSchema()),
                 'annotations' => $annotations,
             ];
+
+            $tools[] = [
+                'name' => 'list_planner_members',
+                'title' => 'List planner members and roles',
+                'description' => 'List the owner and accepted members of one collaboration planner with their planner role: owner, pm, or member. Only the collaboration owner or an accepted member can call this. Use the member id with set_planner_member_role. No email or internal account fields are returned. If the planner is not enabled yet, planner_enabled is false.',
+                'inputSchema' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'collaboration_id' => ['type' => 'string', 'format' => 'uuid'],
+                    ],
+                    'required' => ['collaboration_id'],
+                    'additionalProperties' => false,
+                ],
+                'outputSchema' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'collaboration' => [
+                            'type' => 'object',
+                            'properties' => [
+                                'id' => ['type' => 'string'],
+                                'title' => ['type' => 'string'],
+                            ],
+                            'required' => ['id', 'title'],
+                            'additionalProperties' => false,
+                        ],
+                        'planner_enabled' => ['type' => 'boolean'],
+                        'my_role' => ['type' => 'string', 'enum' => ['owner', 'pm', 'member']],
+                        'members' => [
+                            'type' => 'array',
+                            'items' => [
+                                'type' => 'object',
+                                'properties' => [
+                                    'id' => ['type' => 'string'],
+                                    'username' => ['type' => 'string'],
+                                    'display_name' => ['type' => 'string'],
+                                    'photo_url' => ['type' => 'string'],
+                                    'job_role' => ['type' => 'string'],
+                                    'role' => ['type' => 'string', 'enum' => ['owner', 'pm', 'member']],
+                                    'is_me' => ['type' => 'boolean'],
+                                ],
+                                'required' => ['id', 'username', 'display_name', 'photo_url', 'job_role', 'role', 'is_me'],
+                                'additionalProperties' => false,
+                            ],
+                        ],
+                    ],
+                    'required' => ['collaboration', 'planner_enabled', 'my_role', 'members'],
+                    'additionalProperties' => false,
+                ],
+                'annotations' => $annotations,
+            ];
         }
 
         if (!empty($this->config['write_enabled'])) {
@@ -990,6 +1042,26 @@ final class McpServer
                     'annotations' => $annotations,
                 ];
             }
+
+            $tools[] = [
+                'name' => 'set_planner_member_role',
+                'title' => 'Set a planner member role',
+                'description' => 'Change one accepted member planner role to pm or member. Only the collaboration owner can do this, the planner must be enabled, and the owner role cannot be changed. Call list_planner_members first to get the member id and current role. Without confirm=true this returns a confirmation_required preview and changes nothing.',
+                'inputSchema' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'collaboration_id' => ['type' => 'string', 'format' => 'uuid'],
+                        'user_id' => ['type' => 'string', 'format' => 'uuid', 'description' => 'Accepted member id from list_planner_members. The collaboration owner id is rejected.'],
+                        'role' => ['type' => 'string', 'enum' => ['member', 'pm']],
+                        'idempotency_key' => $idempotencyKey,
+                        'confirm' => $confirm,
+                    ],
+                    'required' => ['collaboration_id', 'user_id', 'role', 'idempotency_key'],
+                    'additionalProperties' => false,
+                ],
+                'outputSchema' => $outputSchema,
+                'annotations' => $annotations,
+            ];
         }
 
         if (in_array('collab:write', $this->scopes(), true)) {
@@ -1315,6 +1387,7 @@ final class McpServer
             'get_collaboration' => 'getCollaboration',
             'list_my_collaborations' => 'listMyCollaborations',
             'list_my_tasks' => 'listMyTasks',
+            'list_planner_members' => 'listPlannerMembers',
             default => '',
         };
         $handler = $this->deps[$depName] ?? null;
@@ -1327,6 +1400,10 @@ final class McpServer
             $result = $name === 'get_collaboration'
                 ? $handler($userId, (string) $normalized['id'])
                 : $handler($userId, $normalized);
+        } catch (McpDomainException $e) {
+            $objectId = isset($normalized['collaboration_id']) ? (string) $normalized['collaboration_id'] : null;
+            $this->audit($params, $headers, 'failure', $e->errorCode, 'collaboration', $objectId);
+            return $this->error($id, $e->httpStatus, -32000, $e->getMessage(), $e->errorCode);
         } catch (Throwable $e) {
             error_log('[MCP TOOL] ' . $name . ' ' . $e->getMessage());
             $this->audit($params, $headers, 'failure', 'service_unavailable');
@@ -1343,7 +1420,9 @@ final class McpServer
         }
 
         $objectType = $name === 'list_my_tasks' ? 'task' : 'collaboration';
-        $objectId = $name === 'get_collaboration' ? (string) $normalized['id'] : null;
+        $objectId = $name === 'get_collaboration'
+            ? (string) $normalized['id']
+            : (isset($normalized['collaboration_id']) ? (string) $normalized['collaboration_id'] : null);
         $this->audit($params, $headers, 'success', null, $objectType, $objectId);
         return $this->toolResult($id, $result);
     }
@@ -1504,6 +1583,7 @@ final class McpServer
             'create_task' => ['collaboration_id', 'title', 'description', 'assignee_id', 'start_date', 'due_date', 'status', 'idempotency_key', 'confirm'],
             'update_task' => ['task_id', 'title', 'description', 'assignee_id', 'start_date', 'due_date', 'status', 'idempotency_key', 'confirm'],
             'complete_task', 'reopen_task' => ['task_id', 'idempotency_key', 'confirm'],
+            'set_planner_member_role' => ['collaboration_id', 'user_id', 'role', 'idempotency_key', 'confirm'],
             'create_collaboration' => ['title', 'description', 'skills_needed', 'required_member', 'type', 'due_date', 'idempotency_key', 'confirm'],
             'create_post' => ['content', 'external_url', 'idempotency_key', 'confirm'],
             'apply_to_collaboration' => ['collaboration_id', 'message', 'idempotency_key', 'confirm'],
@@ -1525,7 +1605,7 @@ final class McpServer
         }
         $out = ['idempotency_key' => $key, 'confirm' => $confirm];
 
-        foreach (['collaboration_id', 'task_id'] as $field) {
+        foreach (['collaboration_id', 'task_id', 'user_id'] as $field) {
             if (!in_array($field, $allowed, true)) {
                 continue;
             }
@@ -1659,6 +1739,14 @@ final class McpServer
             }
         }
 
+        if ($name === 'set_planner_member_role') {
+            $role = $arguments['role'] ?? null;
+            if (!is_string($role) || !in_array($role, ['member', 'pm'], true)) {
+                return [null, 'role must be member or pm'];
+            }
+            $out['role'] = $role;
+        }
+
         if ($name === 'update_task') {
             $patchFields = ['title', 'description', 'assignee_id', 'start_date', 'due_date', 'status'];
             if (array_intersect($patchFields, array_keys($out)) === []) {
@@ -1728,6 +1816,7 @@ final class McpServer
             'get_collaboration' => ['id'],
             'list_my_collaborations' => ['status', 'page', 'limit'],
             'list_my_tasks' => ['status', 'collaboration_id', 'due_from', 'due_to', 'page', 'limit'],
+            'list_planner_members' => ['collaboration_id'],
             default => [],
         };
         foreach (array_keys($arguments) as $key) {
@@ -1778,12 +1867,18 @@ final class McpServer
             $out['status'] = 'open';
         }
 
+        if ($name === 'list_planner_members' && !array_key_exists('collaboration_id', $arguments)) {
+            return [null, 'collaboration_id must be a collaboration UUID'];
+        }
         if (array_key_exists('collaboration_id', $arguments)) {
             $value = $arguments['collaboration_id'];
             if (!is_string($value) || !$this->isUuid($value)) {
                 return [null, 'collaboration_id must be a collaboration UUID'];
             }
             $out['collaboration_id'] = $value;
+        }
+        if ($name === 'list_planner_members') {
+            return [$out, null];
         }
         foreach (['due_from', 'due_to'] as $field) {
             if (!array_key_exists($field, $arguments)) {

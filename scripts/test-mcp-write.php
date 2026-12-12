@@ -91,6 +91,7 @@ function server(bool $write = true, bool $sensitive = true): McpServer
         'getCollaboration' => static fn (string $userId, string $id): ?array => CollaborationService::get($userId, $id),
         'listMyCollaborations' => static fn (string $userId, array $args): array => CollaborationService::listMine($userId, $args),
         'listMyTasks' => static fn (string $userId, array $args): array => PlannerService::listMyTasks($userId, $args),
+        'listPlannerMembers' => static fn (string $userId, array $args): array => PlannerService::listMembers($userId, $args),
         'writeTool' => static fn (string $userId, string $tool, array $args): array => McpWriteService::call($userId, $tool, $args),
         'listApplicants' => static fn (string $userId, array $args): array => McpWriteService::listApplicants($userId, $args),
         'getApplicant' => static fn (string $userId, array $args): array => McpWriteService::getApplicant($userId, $args),
@@ -222,10 +223,11 @@ try {
     $list = $srv->handle(mcpRequest('tools/list'), mcpHeaders('tools/list', null, $ownerRaw));
     $tools = $list['body']['result']['tools'] ?? [];
     $names = array_column($tools, 'name');
-    $writeTools = ['create_task', 'update_task', 'complete_task', 'reopen_task', 'create_collaboration', 'create_post', 'apply_to_collaboration'];
+    $writeTools = ['create_task', 'update_task', 'complete_task', 'reopen_task', 'set_planner_member_role', 'create_collaboration', 'create_post', 'apply_to_collaboration'];
     check('tools/list memuat write + applicants', array_diff(
         [...$writeTools, 'list_applicants', 'get_applicant'], $names
     ) === [], implode(',', $names));
+    check('tools/list memuat list_planner_members', in_array('list_planner_members', $names, true));
     $annOk = true;
     foreach ($tools as $tool) {
         if (in_array($tool['name'] ?? '', $writeTools, true)) {
@@ -261,7 +263,7 @@ try {
         }
     };
     foreach ($tools as $tool) {
-        if (in_array($tool['name'] ?? '', [...$writeTools, 'list_applicants', 'get_applicant'], true)) {
+        if (in_array($tool['name'] ?? '', [...$writeTools, 'list_planner_members', 'list_applicants', 'get_applicant'], true)) {
             $walkSchema($tool['inputSchema'] ?? []);
             if (in_array($tool['name'] ?? '', $writeTools, true)) {
                 $walkSchema($tool['outputSchema'] ?? []);
@@ -281,7 +283,7 @@ try {
     $offNames = array_column($listOff['body']['result']['tools'] ?? [], 'name');
     check('flag off menyembunyikan write + sensitive', array_intersect(
         [...$writeTools, 'list_applicants', 'get_applicant'], $offNames
-    ) === [] && in_array('list_my_tasks', $offNames, true));
+    ) === [] && in_array('list_my_tasks', $offNames, true) && in_array('list_planner_members', $offNames, true));
 
     // --- scope + flag denial ---
     $denied = callTool($srv, 'create_task', [
@@ -439,6 +441,113 @@ try {
         'task_id' => uuid(), 'idempotency_key' => 'missing-' . $suffix, 'confirm' => true,
     ], $ownerRaw);
     check('task tidak ada 404', $missingTask['httpStatus'] === 404 && errorCode($missingTask) === 'task_not_found');
+
+    // --- planner members + roles ---
+    $plannerMembers = callTool($srv, 'list_planner_members', ['collaboration_id' => $boardId], $ownerRaw);
+    $memberRows = structured($plannerMembers)['members'] ?? [];
+    $rolesById = [];
+    foreach ($memberRows as $row) {
+        $rolesById[(string) ($row['id'] ?? '')] = (string) ($row['role'] ?? '');
+    }
+    check('list_planner_members owner melihat role owner/member/pm', $plannerMembers['httpStatus'] === 200
+        && (structured($plannerMembers)['planner_enabled'] ?? null) === true
+        && (structured($plannerMembers)['my_role'] ?? '') === 'owner'
+        && ($rolesById[$ownerId] ?? '') === 'owner'
+        && ($rolesById[$memberId] ?? '') === 'member'
+        && ($rolesById[$pmId] ?? '') === 'pm', json_encode(structured($plannerMembers)));
+    $plannerMembersText = (string) ($plannerMembers['body']['result']['content'][0]['text'] ?? '');
+    check('list_planner_members tanpa email', !str_contains($plannerMembersText, '@example.invalid')
+        && !str_contains($plannerMembersText, '"email"'));
+    $memberList = callTool($srv, 'list_planner_members', ['collaboration_id' => $boardId], $memberRaw);
+    check('list_planner_members accepted member boleh', $memberList['httpStatus'] === 200
+        && (structured($memberList)['my_role'] ?? '') === 'member');
+    $outsiderList = callTool($srv, 'list_planner_members', ['collaboration_id' => $boardId], $outsiderRaw);
+    check('list_planner_members outsider ditolak', $outsiderList['httpStatus'] === 403 && errorCode($outsiderList) === 'not_a_member');
+    $disabledList = callTool($srv, 'list_planner_members', ['collaboration_id' => $noPlannerId], $ownerRaw);
+    check('list_planner_members planner mati tetap info enabled false', $disabledList['httpStatus'] === 200
+        && (structured($disabledList)['planner_enabled'] ?? null) === false);
+
+    $roleArgs = [
+        'collaboration_id' => $boardId,
+        'user_id' => $memberId,
+        'role' => 'pm',
+        'idempotency_key' => 'set-role-' . $suffix,
+    ];
+    $rolePreview = callTool($srv, 'set_planner_member_role', $roleArgs, $ownerRaw);
+    $rolePv = structured($rolePreview);
+    check('preview set_planner_member_role tidak mutasi', $rolePreview['httpStatus'] === 200
+        && ($rolePv['status'] ?? '') === 'confirmation_required'
+        && ($rolePv['summary']['current_role'] ?? '') === 'member'
+        && ($rolePv['summary']['new_role'] ?? '') === 'pm'
+        && (PlannerModel::rolesMap($boardId)[$memberId] ?? null) === null, json_encode($rolePv));
+    $roleSet = callTool($srv, 'set_planner_member_role', [...$roleArgs, 'confirm' => true], $ownerRaw);
+    check('set_planner_member_role owner promote member jadi pm', $roleSet['httpStatus'] === 200
+        && (structured($roleSet)['status'] ?? '') === 'updated'
+        && (structured($roleSet)['previous_role'] ?? '') === 'member'
+        && (structured($roleSet)['role'] ?? '') === 'pm'
+        && (structured($roleSet)['changed'] ?? null) === true
+        && (PlannerModel::rolesMap($boardId)[$memberId] ?? null) === 'pm', json_encode(structured($roleSet)));
+    $roleReplay = callTool($srv, 'set_planner_member_role', [...$roleArgs, 'confirm' => true], $ownerRaw);
+    check('set_planner_member_role idempotency replay', $roleReplay['httpStatus'] === 200
+        && (structured($roleReplay)['idempotent_replay'] ?? null) === true
+        && (structured($roleReplay)['role'] ?? '') === 'pm');
+    $roleConflict = callTool($srv, 'set_planner_member_role', [...$roleArgs, 'role' => 'member', 'confirm' => true], $ownerRaw);
+    check('set_planner_member_role idempotency conflict', $roleConflict['httpStatus'] === 409
+        && errorCode($roleConflict) === 'idempotency_conflict');
+    $roleDemote = callTool($srv, 'set_planner_member_role', [
+        'collaboration_id' => $boardId, 'user_id' => $memberId, 'role' => 'member',
+        'idempotency_key' => 'demote-role-' . $suffix, 'confirm' => true,
+    ], $ownerRaw);
+    check('set_planner_member_role owner demote pm jadi member', $roleDemote['httpStatus'] === 200
+        && (structured($roleDemote)['previous_role'] ?? '') === 'pm'
+        && (structured($roleDemote)['role'] ?? '') === 'member'
+        && (PlannerModel::rolesMap($boardId)[$memberId] ?? null) === null);
+    $roleNoop = callTool($srv, 'set_planner_member_role', [
+        'collaboration_id' => $boardId, 'user_id' => $pmId, 'role' => 'pm',
+        'idempotency_key' => 'noop-role-' . $suffix, 'confirm' => true,
+    ], $ownerRaw);
+    check('set_planner_member_role role sama no-op', $roleNoop['httpStatus'] === 200
+        && (structured($roleNoop)['changed'] ?? null) === false
+        && (PlannerModel::rolesMap($boardId)[$pmId] ?? null) === 'pm');
+    $roleByMember = callTool($srv, 'set_planner_member_role', [
+        'collaboration_id' => $boardId, 'user_id' => $memberId, 'role' => 'pm',
+        'idempotency_key' => 'member-set-role-' . $suffix, 'confirm' => true,
+    ], $memberRaw);
+    check('set_planner_member_role member ditolak', $roleByMember['httpStatus'] === 403
+        && errorCode($roleByMember) === 'role_forbidden');
+    $roleByPm = callTool($srv, 'set_planner_member_role', [
+        'collaboration_id' => $boardId, 'user_id' => $memberId, 'role' => 'pm',
+        'idempotency_key' => 'pm-set-role-' . $suffix, 'confirm' => true,
+    ], $pmRaw);
+    check('set_planner_member_role PM ditolak, owner-only', $roleByPm['httpStatus'] === 403
+        && errorCode($roleByPm) === 'role_forbidden');
+    $roleOwner = callTool($srv, 'set_planner_member_role', [
+        'collaboration_id' => $boardId, 'user_id' => $ownerId, 'role' => 'member',
+        'idempotency_key' => 'owner-set-role-' . $suffix, 'confirm' => true,
+    ], $ownerRaw);
+    check('set_planner_member_role owner immutable', $roleOwner['httpStatus'] === 400
+        && errorCode($roleOwner) === 'owner_role_immutable');
+    $roleOutsider = callTool($srv, 'set_planner_member_role', [
+        'collaboration_id' => $boardId, 'user_id' => $outsiderId, 'role' => 'pm',
+        'idempotency_key' => 'outsider-set-role-' . $suffix, 'confirm' => true,
+    ], $ownerRaw);
+    check('set_planner_member_role target bukan accepted member ditolak', $roleOutsider['httpStatus'] === 400
+        && errorCode($roleOutsider) === 'member_not_found');
+    $roleDisabled = callTool($srv, 'set_planner_member_role', [
+        'collaboration_id' => $noPlannerId, 'user_id' => $memberId, 'role' => 'pm',
+        'idempotency_key' => 'disabled-set-role-' . $suffix, 'confirm' => true,
+    ], $ownerRaw);
+    check('set_planner_member_role planner mati ditolak', $roleDisabled['httpStatus'] === 409
+        && errorCode($roleDisabled) === 'planner_disabled');
+    $roleInvalid = callTool($srv, 'set_planner_member_role', [
+        'collaboration_id' => $boardId, 'user_id' => $memberId, 'role' => 'owner',
+        'idempotency_key' => 'invalid-set-role-' . $suffix, 'confirm' => true,
+    ], $ownerRaw);
+    check('set_planner_member_role role owner invalid', $roleInvalid['httpStatus'] === 400
+        && errorCode($roleInvalid) === 'invalid_params');
+    $roleOldScope = callTool($srv, 'set_planner_member_role', [...$roleArgs, 'confirm' => true], $oldRaw);
+    check('set_planner_member_role token lama ditolak scope tasks:write', $roleOldScope['httpStatus'] === 403
+        && errorCode($roleOldScope) === 'insufficient_scope');
 
     // --- create_collaboration ---
     $collabArgs = [
@@ -607,6 +716,21 @@ try {
     );
     $auditFailure->execute([$ownerId]);
     check('audit failure scope tercatat', (int) $auditFailure->fetchColumn() >= 1);
+    $auditRolePreview = $pdo->prepare(
+        "SELECT COUNT(*) FROM mcp_audit_logs WHERE user_id = ? AND tool_name = 'set_planner_member_role' AND status = 'preview'"
+    );
+    $auditRolePreview->execute([$ownerId]);
+    check('audit preview set role tercatat', (int) $auditRolePreview->fetchColumn() >= 1);
+    $auditRoleSuccess = $pdo->prepare(
+        "SELECT COUNT(*) FROM mcp_audit_logs WHERE user_id = ? AND tool_name = 'set_planner_member_role' AND status = 'success' AND object_type = 'planner_member' AND object_id = ?"
+    );
+    $auditRoleSuccess->execute([$ownerId, $memberId]);
+    check('audit success set role dengan object member', (int) $auditRoleSuccess->fetchColumn() >= 1);
+    $auditListMembers = $pdo->prepare(
+        "SELECT COUNT(*) FROM mcp_audit_logs WHERE user_id = ? AND tool_name = 'list_planner_members' AND status = 'success' AND object_type = 'collaboration' AND object_id = ?"
+    );
+    $auditListMembers->execute([$ownerId, $boardId]);
+    check('audit list planner members tercatat', (int) $auditListMembers->fetchColumn() >= 1);
     $auditApplicants = $pdo->prepare(
         "SELECT COUNT(*) FROM mcp_audit_logs WHERE user_id = ? AND tool_name = 'list_applicants' AND status = 'success'"
     );

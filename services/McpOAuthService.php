@@ -47,8 +47,8 @@ final class McpOAuthService
         return [
             ['scope' => 'profile:read', 'label' => 'Read your profile', 'description' => 'Username, name, bio, skills, and public social links. No email.', 'sensitive' => false],
             ['scope' => 'collab:read', 'label' => 'Read collaborations', 'description' => 'Search and view collaborations you can see.', 'sensitive' => false],
-            ['scope' => 'tasks:read', 'label' => 'Read your tasks', 'description' => 'Planner tasks assigned to you or created by you.', 'sensitive' => false],
-            ['scope' => 'tasks:write', 'label' => 'Create and update tasks', 'description' => 'Create, update, complete, and reopen planner tasks, after you confirm each change in chat.', 'sensitive' => true],
+            ['scope' => 'tasks:read', 'label' => 'Read your tasks and planner members', 'description' => 'Planner tasks assigned to you or created by you, plus planner members and their roles in collaborations you belong to.', 'sensitive' => false],
+            ['scope' => 'tasks:write', 'label' => 'Create and update tasks and planner roles', 'description' => 'Create, update, complete, and reopen planner tasks, and change planner member roles in collaborations you own, after you confirm each change in chat.', 'sensitive' => true],
             ['scope' => 'collab:write', 'label' => 'Create collaborations', 'description' => 'Publish new collaborations as you, after you confirm each one in chat.', 'sensitive' => true],
             ['scope' => 'posts:write', 'label' => 'Create feed posts', 'description' => 'Publish feed posts as you, after you confirm each one in chat.', 'sensitive' => true],
             ['scope' => 'applications:write', 'label' => 'Apply to collaborations', 'description' => 'Send pending applications as you, after you confirm each one in chat.', 'sensitive' => true],
