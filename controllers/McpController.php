@@ -22,9 +22,26 @@ final class McpController
     public static function handle(array $params): void
     {
         $body = is_array($GLOBALS['body'] ?? null) ? $GLOBALS['body'] : [];
+        self::respond(self::server()->handle($body, self::headers()));
+    }
+
+    /**
+     * GET (stream SSE) dan DELETE (session) legacy di /mcp. Server
+     * stateless tidak membuka stream dan tidak punya session, jadi
+     * 405 Allow: POST dengan body error JSON-RPC.
+     *
+     * @param array<string, string> $params
+     */
+    public static function methodNotAllowed(array $params): void
+    {
+        self::respond(self::server()->methodNotAllowed(self::headers()));
+    }
+
+    private static function server(): McpServer
+    {
         $config = mcpConfig();
         $oauth = new McpOAuthService($config);
-        $server = new McpServer($config, [
+        return new McpServer($config, [
             'authenticatePat' => static fn (string $raw): ?array => McpTokenService::authenticate($raw),
             'authenticateOAuth' => static fn (string $raw): ?array => $oauth->authenticateAccessToken($raw),
             'getMyProfile' => static fn (string $userId): ?array => ProfileService::getMyProfile($userId),
@@ -36,13 +53,19 @@ final class McpController
                 McpAuditService::log($entry);
             },
         ]);
-        $response = $server->handle($body, self::headers());
+    }
 
+    /** @param array{httpStatus: int, headers: array<string, string>, body: array<string, mixed>} $response */
+    private static function respond(array $response): void
+    {
         http_response_code($response['httpStatus']);
         foreach ($response['headers'] as $name => $value) {
             header($name . ': ' . $value);
         }
-        echo json_encode($response['body'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Internal error"}}';
+        // Notification legacy dibalas 202 tanpa body.
+        if ($response['httpStatus'] !== 202) {
+            echo json_encode($response['body'], JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES) ?: '{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"Internal error"}}';
+        }
         exit();
     }
 

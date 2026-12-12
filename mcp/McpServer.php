@@ -33,11 +33,28 @@ require_once __DIR__ . '/../utils/CorsPolicy.php';
  *
  * Setiap tools/call diaudit lewat dependency audit, sukses maupun gagal,
  * tanpa payload.
+ *
+ * Kompatibilitas legacy: client MCP lama (Claude.ai) memakai lifecycle
+ * initialize + notifications/initialized, ping, dan tools/list|call
+ * tanpa _meta/header 2026. Request yang membawa _meta protocolVersion
+ * atau header Mcp-Method diperlakukan sebagai 2026-07-28 dan tetap
+ * ketat; selain itu jalur legacy. Auth wajib di kedua jalur, jadi
+ * initialize tanpa kredensial menjawab 401 + WWW-Authenticate supaya
+ * client memulai discovery OAuth, bukan 400. Server stateless: tidak
+ * menerbitkan Mcp-Session-Id dan mengabaikan yang dikirim client.
  */
 final class McpServer
 {
     public const PROTOCOL_VERSION = '2026-07-28';
     public const VERSION = '0.3.0-dev';
+
+    /** Versi legacy yang dinegosiasi apa adanya saat initialize. */
+    public const LEGACY_PROTOCOL_VERSIONS = [
+        '2024-11-05',
+        '2025-03-26',
+        '2025-06-18',
+        '2025-11-25',
+    ];
 
     /** Tool data dan scope wajibnya. Tool diagnostik tidak ada di sini. */
     private const TOOL_SCOPES = [
@@ -86,13 +103,17 @@ final class McpServer
             : null;
         $rawId = $request['id'] ?? null;
         $id = (is_int($rawId) || is_string($rawId)) ? $rawId : null;
+        $method = $request['method'] ?? null;
+        // Notification JSON-RPC tidak membawa id dan tidak dibalas body.
+        $isNotification = is_string($method) && str_starts_with($method, 'notifications/');
 
-        if (($request['jsonrpc'] ?? null) !== '2.0' || !is_string($request['method'] ?? null) || $id === null
+        if (($request['jsonrpc'] ?? null) !== '2.0' || !is_string($method)
+            || (!$isNotification && $id === null)
+            || ($rawId !== null && $id === null)
             || (isset($request['params']) && !is_array($request['params']))) {
             return $this->error($id, 400, -32600, 'Invalid Request', 'invalid_request');
         }
 
-        $method = $request['method'];
         $params = is_array($request['params'] ?? null) ? $request['params'] : [];
 
         if (empty($this->config['enabled'])) {
@@ -107,16 +128,27 @@ final class McpServer
             return $this->error($id, 403, -32001, 'Origin is not allowed for MCP', 'origin_forbidden');
         }
 
-        $protocolError = $this->validateProtocol($params, $headers);
-        if ($protocolError !== null) {
-            return $this->error($id, 400, -32602, $protocolError[1], $protocolError[0]);
+        // Sinyal 2026: _meta protocolVersion atau header Mcp-Method.
+        // Tanpa keduanya request adalah legacy (initialize/ping/tools
+        // ala Claude.ai) dan tidak wajib membawa metadata 2026.
+        $meta = is_array($params['_meta'] ?? null) ? $params['_meta'] : [];
+        $is2026 = array_key_exists('io.modelcontextprotocol/protocolVersion', $meta)
+            || isset($headers['mcp-method']);
+
+        if ($is2026) {
+            $protocolError = $this->validateProtocol($params, $headers);
+            if ($protocolError !== null) {
+                return $this->error($id, 400, -32602, $protocolError[1], $protocolError[0]);
+            }
+
+            $headerMethod = $headers['mcp-method'] ?? null;
+            if ($headerMethod === null || $headerMethod !== $method) {
+                return $this->error($id, 400, -32602, 'Mcp-Method header does not match JSON-RPC method', 'header_mismatch');
+            }
         }
 
-        $headerMethod = $headers['mcp-method'] ?? null;
-        if ($headerMethod === null || $headerMethod !== $method) {
-            return $this->error($id, 400, -32602, 'Mcp-Method header does not match JSON-RPC method', 'header_mismatch');
-        }
-
+        // Auth sebelum validasi legacy: initialize tanpa kredensial
+        // harus 401 + WWW-Authenticate agar client memulai OAuth.
         $authError = $this->authorize($headers);
         if ($authError !== null) {
             if ($method === 'tools/call') {
@@ -125,11 +157,24 @@ final class McpServer
             return $this->error($id, $authError[0], -32001, $authError[2], $authError[1]);
         }
 
+        if (!$is2026) {
+            $legacyError = $this->validateLegacyHeaders($headers);
+            if ($legacyError !== null) {
+                return $this->error($id, 400, -32602, $legacyError[1], $legacyError[0]);
+            }
+        }
+
         return match ($method) {
-            'server/discover' => $this->result($id, $this->discoverResult()),
-            'tools/list' => $this->result($id, $this->toolsListResult()),
-            'tools/call' => $this->callTool($id, $params, $headers),
-            default => $this->error($id, 400, -32601, 'Method not found', 'method_not_found'),
+            'initialize' => $this->initialize($id, $params),
+            'ping' => $this->result($id, new stdClass()),
+            'server/discover' => $is2026
+                ? $this->result($id, $this->discoverResult())
+                : $this->error($id, 400, -32602, 'MCP protocol version, clientInfo, and clientCapabilities are required', 'missing_request_metadata'),
+            'tools/list' => $this->result($id, $this->toolsListResult(!$is2026)),
+            'tools/call' => $this->callTool($id, $params, $headers, $is2026),
+            default => $isNotification
+                ? $this->accepted()
+                : $this->error($id, 400, -32601, 'Method not found', 'method_not_found'),
         };
     }
 
@@ -220,7 +265,7 @@ final class McpServer
         return [
             'Access-Control-Allow-Origin' => $origin,
             'Vary' => 'Origin',
-            'Access-Control-Expose-Headers' => 'WWW-Authenticate, MCP-Protocol-Version, Mcp-Method, Mcp-Name',
+            'Access-Control-Expose-Headers' => 'WWW-Authenticate, MCP-Protocol-Version, Mcp-Method, Mcp-Name, Mcp-Session-Id',
         ];
     }
 
@@ -243,8 +288,8 @@ final class McpServer
         $headers = [
             'Vary' => 'Origin, Access-Control-Request-Headers',
             'Access-Control-Allow-Methods' => $methods,
-            'Access-Control-Allow-Headers' => 'Content-Type, Authorization, MCP-Protocol-Version, Mcp-Method, Mcp-Name',
-            'Access-Control-Expose-Headers' => 'WWW-Authenticate, MCP-Protocol-Version, Mcp-Method, Mcp-Name',
+            'Access-Control-Allow-Headers' => 'Content-Type, Authorization, MCP-Protocol-Version, Mcp-Method, Mcp-Name, Mcp-Session-Id, Last-Event-ID',
+            'Access-Control-Expose-Headers' => 'WWW-Authenticate, MCP-Protocol-Version, Mcp-Method, Mcp-Name, Mcp-Session-Id',
             'Access-Control-Max-Age' => '86400',
         ];
         $origin = trim($origin);
@@ -340,6 +385,116 @@ final class McpServer
             return ['header_mismatch', 'MCP protocol version header does not match request metadata'];
         }
         return null;
+    }
+
+    /**
+     * Validasi header jalur legacy. MCP-Protocol-Version boleh absen
+     * (client lama tidak mengirimnya); bila ada harus versi legacy
+     * yang didukung. Header versi 2026 tanpa _meta berarti metadata
+     * 2026 hilang, bukan legacy. Mcp-Session-Id diabaikan karena
+     * server stateless, formatnya saja yang dicek.
+     *
+     * @param array<string, string> $headers
+     * @return array{0: string, 1: string}|null
+     */
+    private function validateLegacyHeaders(array $headers): ?array
+    {
+        $version = $headers['mcp-protocol-version'] ?? null;
+        if ($version !== null) {
+            if ($version === self::PROTOCOL_VERSION) {
+                return ['missing_request_metadata', 'MCP protocol version, clientInfo, and clientCapabilities are required'];
+            }
+            if (!in_array($version, self::LEGACY_PROTOCOL_VERSIONS, true)) {
+                return ['unsupported_protocol_version', 'Unsupported MCP protocol version'];
+            }
+        }
+        $sessionId = $headers['mcp-session-id'] ?? null;
+        if ($sessionId !== null
+            && preg_match('/^[A-Za-z0-9._~+\/-]{1,256}$/', $sessionId) !== 1) {
+            return ['invalid_params', 'Mcp-Session-Id header format is invalid'];
+        }
+        return null;
+    }
+
+    /**
+     * Lifecycle legacy initialize. Versi yang didukung dinegosiasi apa
+     * adanya; versi lain dijawab versi legacy terbaru yang didukung
+     * server, sesuai aturan negosiasi MCP. Tanpa Mcp-Session-Id:
+     * server stateless dan client legacy menerima ketiadaannya.
+     *
+     * @param array<string, mixed> $params
+     * @return array{httpStatus: int, headers: array<string, string>, body: array<string, mixed>}
+     */
+    private function initialize(int|string|null $id, array $params): array
+    {
+        $requested = $params['protocolVersion'] ?? null;
+        if (!is_string($requested) || trim($requested) === '') {
+            return $this->error($id, 400, -32602, 'protocolVersion is required', 'invalid_params');
+        }
+        foreach (['capabilities', 'clientInfo'] as $field) {
+            $value = $params[$field] ?? null;
+            if ($value !== null && !is_array($value) && !$value instanceof stdClass) {
+                return $this->error($id, 400, -32602, $field . ' must be an object', 'invalid_params');
+            }
+        }
+        $clientInfo = is_array($params['clientInfo'] ?? null) ? $params['clientInfo'] : [];
+        foreach (['name', 'version'] as $field) {
+            if (isset($clientInfo[$field]) && !is_string($clientInfo[$field])) {
+                return $this->error($id, 400, -32602, 'clientInfo.' . $field . ' must be a string', 'invalid_params');
+            }
+        }
+
+        $supported = [...self::LEGACY_PROTOCOL_VERSIONS, self::PROTOCOL_VERSION];
+        $negotiated = in_array($requested, $supported, true)
+            ? $requested
+            : self::LEGACY_PROTOCOL_VERSIONS[array_key_last(self::LEGACY_PROTOCOL_VERSIONS)];
+
+        return $this->result($id, [
+            'protocolVersion' => $negotiated,
+            'capabilities' => [
+                'tools' => ['listChanged' => false],
+            ],
+            'serverInfo' => [
+                'name' => 'underflow-mcp',
+                'title' => 'Underflow MCP',
+                'version' => self::VERSION,
+            ],
+            'instructions' => $this->instructions(),
+        ], ['MCP-Protocol-Version' => $negotiated]);
+    }
+
+    /**
+     * Respons untuk method HTTP selain POST di /mcp (GET stream SSE
+     * dan DELETE session legacy). Server stateless tidak membuka
+     * stream dan tidak punya session, jadi 405 + Allow: POST dengan
+     * body error JSON-RPC, yang diizinkan spec streamable HTTP.
+     *
+     * @param array<string, string> $headers Header huruf kecil.
+     * @return array{httpStatus: int, headers: array<string, string>, body: array<string, mixed>}
+     */
+    public function methodNotAllowed(array $headers): array
+    {
+        $this->auth = null;
+        $origin = trim((string) ($headers['origin'] ?? ''));
+        $this->corsOrigin = $origin !== '' && self::originAllowed($origin, $this->config)
+            ? $origin
+            : null;
+        return $this->error(
+            null,
+            405,
+            -32000,
+            'Method not allowed. Use POST for MCP requests.',
+            'method_not_allowed',
+            ['Allow' => 'POST']
+        );
+    }
+
+    /** Balasan notification: 202 tanpa body. */
+    private function accepted(): array
+    {
+        $headers = $this->responseHeaders();
+        unset($headers['Content-Type']);
+        return ['httpStatus' => 202, 'headers' => $headers, 'body' => []];
     }
 
     /**
@@ -480,15 +635,24 @@ final class McpServer
                 'title' => 'Underflow MCP',
                 'version' => self::VERSION,
             ],
-            'instructions' => 'Underflow MCP. Diagnostic tools need no data scope. Data tools need an OAuth access token or personal access token: profile:read for get_my_profile, collab:read for collaboration tools, tasks:read for list_my_tasks. Results contain safe fields only.',
+            'instructions' => $this->instructions(),
             'ttlMs' => 30000,
             'cacheScope' => 'private',
         ];
     }
 
-    /** @return array<string, mixed> */
-    private function toolsListResult(): array
+    private function instructions(): string
     {
+        return 'Underflow MCP. Diagnostic tools need no data scope. Data tools need an OAuth access token or personal access token: profile:read for get_my_profile, collab:read for collaboration tools, tasks:read for list_my_tasks. Results contain safe fields only.';
+    }
+
+    /** @return array<string, mixed> */
+    private function toolsListResult(bool $legacy = false): array
+    {
+        if ($legacy) {
+            // Cache hint ttlMs/cacheScope adalah field 2026.
+            return ['tools' => $this->tools()];
+        }
         return [
             'tools' => $this->tools(),
             'ttlMs' => 30000,
@@ -689,16 +853,20 @@ final class McpServer
     /**
      * @param array<string, mixed> $params
      * @param array<string, string> $headers
+     * @param bool $strictName Jalur 2026 mewajibkan header Mcp-Name;
+     *        jalur legacy hanya menolak bila header ada tapi beda.
      * @return array{httpStatus: int, headers: array<string, string>, body: array<string, mixed>}
      */
-    private function callTool(int|string $id, array $params, array $headers): array
+    private function callTool(int|string|null $id, array $params, array $headers, bool $strictName = true): array
     {
         $name = $params['name'] ?? null;
         if (!is_string($name) || $name === '') {
             $this->audit($params, $headers, 'failure', 'invalid_params');
             return $this->error($id, 400, -32602, 'Tool name is required', 'invalid_params');
         }
-        if (($headers['mcp-name'] ?? null) !== $name) {
+        $nameHeader = $headers['mcp-name'] ?? null;
+        if (($strictName && $nameHeader !== $name)
+            || (!$strictName && $nameHeader !== null && $nameHeader !== $name)) {
             $this->audit($params, $headers, 'failure', 'header_mismatch');
             return $this->error($id, 400, -32602, 'Mcp-Name header does not match tool name', 'header_mismatch');
         }
@@ -759,7 +927,7 @@ final class McpServer
      * @param array<string, mixed> $arguments
      * @return array{httpStatus: int, headers: array<string, string>, body: array<string, mixed>}
      */
-    private function callGetMyProfile(int|string $id, array $params, array $headers, array $arguments): array
+    private function callGetMyProfile(int|string|null $id, array $params, array $headers, array $arguments): array
     {
         if ($arguments !== []) {
             $this->audit($params, $headers, 'failure', 'invalid_params');
@@ -804,7 +972,7 @@ final class McpServer
      * @param array<string, mixed> $arguments
      * @return array{httpStatus: int, headers: array<string, string>, body: array<string, mixed>}
      */
-    private function callDataTool(int|string $id, array $params, array $headers, string $name, array $arguments): array
+    private function callDataTool(int|string|null $id, array $params, array $headers, string $name, array $arguments): array
     {
         $scope = self::TOOL_SCOPES[$name];
         if (!in_array($scope, $this->scopes(), true)) {
@@ -1141,7 +1309,7 @@ final class McpServer
     }
 
     /** @param array<string, mixed> $structured @return array{httpStatus: int, headers: array<string, string>, body: array<string, mixed>} */
-    private function toolResult(int|string $id, array $structured): array
+    private function toolResult(int|string|null $id, array $structured): array
     {
         return $this->result($id, [
             'content' => [[
@@ -1163,20 +1331,28 @@ final class McpServer
         return $headers;
     }
 
-    /** @param array<string, mixed> $result @return array{httpStatus: int, headers: array<string, string>, body: array<string, mixed>} */
-    private function result(int|string $id, array $result): array
+    /**
+     * @param array<string, mixed>|stdClass $result stdClass kosong untuk
+     *        result objek kosong (ping), supaya JSON-nya {} bukan [].
+     * @param array<string, string> $extraHeaders
+     * @return array{httpStatus: int, headers: array<string, string>, body: array<string, mixed>}
+     */
+    private function result(int|string|null $id, array|stdClass $result, array $extraHeaders = []): array
     {
         return [
             'httpStatus' => 200,
-            'headers' => $this->responseHeaders(),
+            'headers' => array_merge($this->responseHeaders(), $extraHeaders),
             'body' => ['jsonrpc' => '2.0', 'id' => $id, 'result' => $result],
         ];
     }
 
-    /** @return array{httpStatus: int, headers: array<string, string>, body: array<string, mixed>} */
-    private function error(int|string|null $id, int $httpStatus, int $code, string $message, string $errorCode): array
+    /**
+     * @param array<string, string> $extraHeaders
+     * @return array{httpStatus: int, headers: array<string, string>, body: array<string, mixed>}
+     */
+    private function error(int|string|null $id, int $httpStatus, int $code, string $message, string $errorCode, array $extraHeaders = []): array
     {
-        $headers = $this->responseHeaders();
+        $headers = array_merge($this->responseHeaders(), $extraHeaders);
         if ($httpStatus === 401) {
             $issuer = rtrim((string) ($this->config['issuer_url'] ?? ''), '/');
             if ($issuer === '') {

@@ -16,6 +16,9 @@ require_once BASE_PATH . '/controllers/McpTokenController.php';
 require_once BASE_PATH . '/controllers/McpOAuthController.php';
 
 $router->post('/mcp', [McpController::class, 'handle']);
+// Stream GET dan DELETE session legacy: stateless, jadi 405 Allow POST.
+$router->get('/mcp', [McpController::class, 'methodNotAllowed']);
+$router->delete('/mcp', [McpController::class, 'methodNotAllowed']);
 
 // Discovery OAuth (RFC 9728 + RFC 8414).
 $router->get('/.well-known/oauth-protected-resource', [McpOAuthController::class, 'protectedResource']);

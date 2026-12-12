@@ -1,8 +1,15 @@
 # Underflow MCP dev lokal
 
-Endpoint `POST /mcp` stateless mengikuti arah MCP 2026-07-28: tanpa
-`initialize`, tanpa session, `server/discover`, `tools/list`, dan
-`tools/call`.
+Endpoint `POST /mcp` stateless mengikuti arah MCP 2026-07-28:
+`server/discover`, `tools/list`, dan `tools/call` dengan `_meta` dan
+header `Mcp-Method`/`Mcp-Name`, tanpa session. Client legacy seperti
+Claude.ai juga didukung: lifecycle `initialize` (2024-11-05 sampai
+2025-11-25, plus negosiasi 2026-07-28), `notifications/initialized`,
+`ping`, dan tools tanpa metadata 2026. Auth wajib di kedua jalur;
+`initialize` tanpa kredensial menjawab 401 + `WWW-Authenticate` supaya
+client memulai discovery OAuth. `GET`/`DELETE /mcp` menjawab 405
+`Allow: POST` karena server tidak membuka stream dan tidak punya
+session.
 
 ## Fase 1 read-only
 
@@ -152,6 +159,7 @@ php scripts/test-mcp-fase1.php
 php scripts/test-mcp-collab-tasks.php
 php scripts/test-mcp-oauth.php
 php scripts/test-mcp-oauth-http.php
+php scripts/test-mcp-legacy.php
 ```
 
 Test Fase 1, collab/tasks, dan OAuth memakai database lokal, membuat
