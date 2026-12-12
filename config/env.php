@@ -65,12 +65,17 @@ function loadEnv(string $path): void
             $value = substr($value, 1, -1);
         }
 
-        // Daftarkan ke tiga tempat agar bisa diakses dengan cara apapun
-        if (!array_key_exists($key, $_ENV)) {
-            $_ENV[$key]    = $value;
-            $_SERVER[$key] = $value;
-            putenv("{$key}={$value}");
-        }
+        // File .env adalah sumber kebenaran dan selalu menang, termasuk
+        // atas nilai lama yang tertinggal di environment proses.
+        // Alasan: putenv() mengubah environment proses yang hidup terus
+        // (php -S / worker), jadi aturan first-wins membuat edit .env
+        // tidak pernah efektif sampai server direstart, dan key duplikat
+        // di file membuat nilai pertama yang menang. Dengan file selalu
+        // menang, edit .env berlaku di request berikutnya dan duplikat
+        // terakhir yang dipakai.
+        $_ENV[$key]    = $value;
+        $_SERVER[$key] = $value;
+        putenv("{$key}={$value}");
     }
 }
 
