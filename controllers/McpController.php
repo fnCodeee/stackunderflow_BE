@@ -9,6 +9,7 @@ require_once BASE_PATH . '/services/McpOAuthService.php';
 require_once BASE_PATH . '/services/ProfileService.php';
 require_once BASE_PATH . '/services/CollaborationService.php';
 require_once BASE_PATH . '/services/PlannerService.php';
+require_once BASE_PATH . '/services/McpWriteService.php';
 require_once BASE_PATH . '/services/McpAuditService.php';
 
 /**
@@ -49,6 +50,9 @@ final class McpController
             'getCollaboration' => static fn (string $userId, string $id): ?array => CollaborationService::get($userId, $id),
             'listMyCollaborations' => static fn (string $userId, array $args): array => CollaborationService::listMine($userId, $args),
             'listMyTasks' => static fn (string $userId, array $args): array => PlannerService::listMyTasks($userId, $args),
+            'writeTool' => static fn (string $userId, string $tool, array $args): array => McpWriteService::call($userId, $tool, $args),
+            'listApplicants' => static fn (string $userId, array $args): array => McpWriteService::listApplicants($userId, $args),
+            'getApplicant' => static fn (string $userId, array $args): array => McpWriteService::getApplicant($userId, $args),
             'audit' => static function (array $entry): void {
                 McpAuditService::log($entry);
             },

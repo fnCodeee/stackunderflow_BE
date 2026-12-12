@@ -1,0 +1,643 @@
+<?php
+
+declare(strict_types=1);
+
+/**
+ * scripts/test-mcp-write.php
+ * Test tool MCP write + applicants terhadap database lokal.
+ * Membuat user/collab/task/token sementara lalu membersihkannya.
+ * Migration idempotency dijalankan dua kali untuk membuktikan idempotent.
+ * AI moderator dimatikan di proses test supaya worker tidak spawn;
+ * yang dicek adalah field moderation pada hasil, bukan verdict AI.
+ *
+ * Jalankan: php scripts/test-mcp-write.php
+ */
+
+define('BASE_PATH', dirname(__DIR__));
+require_once BASE_PATH . '/config/database.php';
+$_ENV['AI_MOD_ENABLED'] = '0';
+putenv('AI_MOD_ENABLED=0');
+require_once BASE_PATH . '/services/McpTokenService.php';
+require_once BASE_PATH . '/services/ProfileService.php';
+require_once BASE_PATH . '/services/CollaborationService.php';
+require_once BASE_PATH . '/services/PlannerService.php';
+require_once BASE_PATH . '/services/McpWriteService.php';
+require_once BASE_PATH . '/services/McpAuditService.php';
+require_once BASE_PATH . '/mcp/McpServer.php';
+
+$passed = 0;
+$failed = 0;
+
+function check(string $label, bool $condition, string $detail = ''): void
+{
+    global $passed, $failed;
+    if ($condition) {
+        $passed++;
+        echo "PASS: {$label}" . PHP_EOL;
+        return;
+    }
+    $failed++;
+    echo "FAIL: {$label}" . ($detail !== '' ? " -- {$detail}" : '') . PHP_EOL;
+}
+
+function mcpRequest(string $method, array $params = [], bool $legacy = false): array
+{
+    if (!$legacy) {
+        $params['_meta'] = [
+            'io.modelcontextprotocol/protocolVersion' => '2026-07-28',
+            'io.modelcontextprotocol/clientInfo' => ['name' => 'write-test', 'version' => '1.0.0'],
+            'io.modelcontextprotocol/clientCapabilities' => new stdClass(),
+        ];
+    }
+    return ['jsonrpc' => '2.0', 'id' => 1, 'method' => $method, 'params' => $params];
+}
+
+function mcpHeaders(string $method, ?string $tool, ?string $bearer, bool $legacy = false): array
+{
+    $headers = [
+        'content-type' => 'application/json',
+        'user-agent' => 'write-test/1.0',
+        'x-client-ip' => '127.0.0.1',
+    ];
+    if (!$legacy) {
+        $headers['mcp-protocol-version'] = '2026-07-28';
+        $headers['mcp-method'] = $method;
+        if ($tool !== null) {
+            $headers['mcp-name'] = $tool;
+        }
+    }
+    if ($bearer !== null) {
+        $headers['authorization'] = 'Bearer ' . $bearer;
+    }
+    return $headers;
+}
+
+function server(bool $write = true, bool $sensitive = true): McpServer
+{
+    return new McpServer([
+        'enabled' => true,
+        'pat_enabled' => true,
+        'write_enabled' => $write,
+        'sensitive_tools_enabled' => $sensitive,
+        'dev_token_hash' => hash('sha256', 'dev-token-test'),
+        'dev_token_expires_at' => time() + 3600,
+        'dev_scopes' => ['mcp:dev'],
+        'resource_url' => 'http://127.0.0.1:8000/mcp',
+        'app_env' => 'development',
+    ], [
+        'authenticatePat' => static fn (string $raw): ?array => McpTokenService::authenticate($raw),
+        'getMyProfile' => static fn (string $userId): ?array => ProfileService::getMyProfile($userId),
+        'searchCollaborations' => static fn (string $userId, array $args): array => CollaborationService::search($userId, $args),
+        'getCollaboration' => static fn (string $userId, string $id): ?array => CollaborationService::get($userId, $id),
+        'listMyCollaborations' => static fn (string $userId, array $args): array => CollaborationService::listMine($userId, $args),
+        'listMyTasks' => static fn (string $userId, array $args): array => PlannerService::listMyTasks($userId, $args),
+        'writeTool' => static fn (string $userId, string $tool, array $args): array => McpWriteService::call($userId, $tool, $args),
+        'listApplicants' => static fn (string $userId, array $args): array => McpWriteService::listApplicants($userId, $args),
+        'getApplicant' => static fn (string $userId, array $args): array => McpWriteService::getApplicant($userId, $args),
+        'audit' => static function (array $entry): void {
+            McpAuditService::log($entry);
+        },
+    ]);
+}
+
+function callTool(McpServer $srv, string $tool, array $args, string $bearer, bool $legacy = false): array
+{
+    return $srv->handle(
+        mcpRequest('tools/call', ['name' => $tool, 'arguments' => $args === [] ? new stdClass() : $args], $legacy),
+        mcpHeaders('tools/call', $tool, $bearer, $legacy)
+    );
+}
+
+function structured(array $response): array
+{
+    $value = $response['body']['result']['structuredContent'] ?? [];
+    return is_array($value) ? $value : [];
+}
+
+function errorCode(array $response): string
+{
+    return (string) ($response['body']['error']['data']['code'] ?? '');
+}
+
+function uuid(): string
+{
+    return McpTokenService::newUuid();
+}
+
+$pdo = getDB();
+$suffix = bin2hex(random_bytes(4));
+$marker = 'McpWrite' . $suffix;
+$ownerId = uuid();
+$memberId = uuid();
+$pmId = uuid();
+$outsiderId = uuid();
+$applicantId = uuid();
+$userIds = [$ownerId, $memberId, $pmId, $outsiderId, $applicantId];
+$boardId = uuid();      // owner, planner on, member + pm
+$openId = uuid();       // owner, open, kursi tersedia
+$fullId = uuid();       // owner, open, required_member 1 (penuh)
+$closedId = uuid();     // owner, in-progress
+$noPlannerId = uuid();  // owner, open, planner off
+$collabIds = [$boardId, $openId, $fullId, $closedId, $noPlannerId];
+$skillMine = uuid();
+$skillTheirs = uuid();
+$skillIds = [$skillMine, $skillTheirs];
+$tokenIds = [];
+$createdCollabIds = [];
+$createdPostIds = [];
+
+try {
+    $migrationSql = (string) file_get_contents(BASE_PATH . '/database/migrations/20261212_mcp_write_idempotency.sql');
+    check('migration idempotency tanpa USE', !preg_match('/^\s*USE\s+/mi', $migrationSql));
+    $pdo->exec($migrationSql);
+    $pdo->exec($migrationSql);
+    check('migration idempotency idempotent', (int) $pdo->query(
+        "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'mcp_idempotency_keys'"
+    )->fetchColumn() === 1);
+
+    check('allowlist PAT memuat scope write dan applicants', McpTokenService::normalizeScopes(
+        ['tasks:write', 'collab:write', 'posts:write', 'applications:write', 'applicants:read', 'admin:write', 'offline_access']
+    ) === ['tasks:write', 'collab:write', 'posts:write', 'applications:write', 'applicants:read']);
+
+    $insertUser = $pdo->prepare(
+        "INSERT INTO users (id, username, password, email, role, account_status, email_verified_at)
+         VALUES (?, ?, ?, ?, 'user', 'active', NOW())"
+    );
+    $insertProfile = $pdo->prepare(
+        'INSERT INTO profiles (id, user_id, full_name, bio, profile_detail, photo_profile_url)
+         VALUES (?, ?, ?, ?, ?, ?)'
+    );
+    foreach ([[$ownerId, 'owner'], [$memberId, 'member'], [$pmId, 'pm'], [$outsiderId, 'outsider'], [$applicantId, 'applicant']] as [$uid, $label]) {
+        $username = 'mcpw_' . $label . '_' . $suffix;
+        $insertUser->execute([$uid, $username, password_hash(bin2hex(random_bytes(8)), PASSWORD_BCRYPT), $username . '@example.invalid']);
+        $insertProfile->execute([uuid(), $uid, ucfirst($label) . ' ' . $marker, 'bio ' . $label, 'detail', 'https://example.invalid/p.png']);
+    }
+    $pdo->prepare('INSERT INTO skills (id, skill_name, scope, created_by) VALUES (?, ?, ?, ?)')
+        ->execute([$skillMine, 'Mine' . $suffix, 'private', $ownerId]);
+    $pdo->prepare('INSERT INTO skills (id, skill_name, scope, created_by) VALUES (?, ?, ?, ?)')
+        ->execute([$skillTheirs, 'Theirs' . $suffix, 'private', $outsiderId]);
+    $pdo->prepare('INSERT INTO user_skill (id, user_id, skill_id) VALUES (?, ?, ?)')
+        ->execute([uuid(), $applicantId, $skillMine]);
+    $pdo->prepare('INSERT INTO profile_social_medias (id, user_id, platform, url) VALUES (?, ?, ?, ?)')
+        ->execute([uuid(), $applicantId, 'github', 'https://github.com/example-' . $suffix]);
+
+    $insertCollab = $pdo->prepare(
+        'INSERT INTO collaborations
+            (id, user_id, title, description, type, due_date, required_member, status, planner_enabled)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
+    );
+    $insertCollab->execute([$boardId, $ownerId, $marker . ' Board', 'planner board', 'product', '2027-06-01', 5, 'in-progress', 1]);
+    $insertCollab->execute([$openId, $ownerId, $marker . ' Open', 'open seats', 'coursework', '2027-06-01', 3, 'open', 0]);
+    $insertCollab->execute([$fullId, $ownerId, $marker . ' Full', 'no seats', 'coursework', null, 1, 'open', 0]);
+    $insertCollab->execute([$closedId, $ownerId, $marker . ' Closed', 'started', 'coursework', null, 3, 'in-progress', 0]);
+    $insertCollab->execute([$noPlannerId, $ownerId, $marker . ' NoPlanner', 'planner off', 'coursework', null, 3, 'open', 0]);
+
+    $insertMember = $pdo->prepare('INSERT INTO user_collaboration (id, user_id, collaboration_id, status) VALUES (?, ?, ?, ?)');
+    foreach ([[$ownerId, $boardId], [$memberId, $boardId], [$pmId, $boardId], [$ownerId, $openId], [$ownerId, $fullId], [$ownerId, $closedId], [$ownerId, $noPlannerId]] as [$uid, $cid]) {
+        $insertMember->execute([uuid(), $uid, $cid, 'not-started']);
+    }
+    $pdo->prepare("INSERT INTO collab_planner_roles (collab_id, user_id, role, timestamp) VALUES (?, ?, 'pm', NOW())")
+        ->execute([$boardId, $pmId]);
+
+    // Applicant yang sudah ada di open collab (untuk list/get applicants).
+    $existingApplicationId = uuid();
+    $pdo->prepare('INSERT INTO collaboration_applications (id, user_id, collab_id, message, status) VALUES (?, ?, ?, ?, ?)')
+        ->execute([$existingApplicationId, $applicantId, $openId, 'pitch ' . $marker, 'pending']);
+
+    $allWrite = ['profile:read', 'collab:read', 'tasks:read', 'tasks:write', 'collab:write', 'posts:write', 'applications:write', 'applicants:read'];
+    $mk = static function (string $uid, string $name, array $scopes) use (&$tokenIds): string {
+        $created = McpTokenService::create($uid, $name, $scopes, 30);
+        $tokenIds[] = (string) $created['record']['id'];
+        return (string) $created['raw'];
+    };
+    $ownerRaw = $mk($ownerId, 'owner write', $allWrite);
+    $memberRaw = $mk($memberId, 'member write', $allWrite);
+    $pmRaw = $mk($pmId, 'pm write', $allWrite);
+    $outsiderRaw = $mk($outsiderId, 'outsider write', $allWrite);
+    $oldRaw = $mk($ownerId, 'old read only', ['profile:read', 'collab:read', 'tasks:read']);
+
+    $srv = server();
+
+    // --- tools/list gating ---
+    $list = $srv->handle(mcpRequest('tools/list'), mcpHeaders('tools/list', null, $ownerRaw));
+    $tools = $list['body']['result']['tools'] ?? [];
+    $names = array_column($tools, 'name');
+    $writeTools = ['create_task', 'update_task', 'complete_task', 'reopen_task', 'create_collaboration', 'create_post', 'apply_to_collaboration'];
+    check('tools/list memuat write + applicants', array_diff(
+        [...$writeTools, 'list_applicants', 'get_applicant'], $names
+    ) === [], implode(',', $names));
+    $annOk = true;
+    foreach ($tools as $tool) {
+        if (in_array($tool['name'] ?? '', $writeTools, true)) {
+            $annOk = $annOk
+                && ($tool['annotations']['readOnlyHint'] ?? null) === false
+                && ($tool['annotations']['destructiveHint'] ?? null) === false
+                && trim((string) ($tool['title'] ?? '')) !== ''
+                && str_contains((string) ($tool['description'] ?? ''), 'confirm');
+        }
+        if (in_array($tool['name'] ?? '', ['list_applicants', 'get_applicant'], true)) {
+            $annOk = $annOk && ($tool['annotations']['readOnlyHint'] ?? null) === true;
+        }
+    }
+    check('annotations write tool benar', $annOk);
+
+    $listOld = $srv->handle(mcpRequest('tools/list'), mcpHeaders('tools/list', null, $oldRaw));
+    $oldNames = array_column($listOld['body']['result']['tools'] ?? [], 'name');
+    check('token lama tidak melihat tool baru', array_intersect(
+        [...$writeTools, 'list_applicants', 'get_applicant'], $oldNames
+    ) === []);
+
+    $srvOff = server(false, false);
+    $listOff = $srvOff->handle(mcpRequest('tools/list'), mcpHeaders('tools/list', null, $ownerRaw));
+    $offNames = array_column($listOff['body']['result']['tools'] ?? [], 'name');
+    check('flag off menyembunyikan write + sensitive', array_intersect(
+        [...$writeTools, 'list_applicants', 'get_applicant'], $offNames
+    ) === [] && in_array('list_my_tasks', $offNames, true));
+
+    // --- scope + flag denial ---
+    $denied = callTool($srv, 'create_task', [
+        'collaboration_id' => $boardId, 'title' => 'x', 'idempotency_key' => 'old-token-1', 'confirm' => true,
+    ], $oldRaw);
+    check('token lama ditolak scope tasks:write', $denied['httpStatus'] === 403 && errorCode($denied) === 'insufficient_scope');
+    $deniedApplicants = callTool($srv, 'list_applicants', ['collaboration_id' => $openId], $oldRaw);
+    check('token lama ditolak scope applicants:read', $deniedApplicants['httpStatus'] === 403 && errorCode($deniedApplicants) === 'insufficient_scope');
+
+    $flagOff = callTool($srvOff, 'create_task', [
+        'collaboration_id' => $boardId, 'title' => 'x', 'idempotency_key' => 'flag-off-1', 'confirm' => true,
+    ], $ownerRaw);
+    check('write flag off ditolak', $flagOff['httpStatus'] === 503 && errorCode($flagOff) === 'write_disabled');
+    $sensOff = callTool($srvOff, 'list_applicants', ['collaboration_id' => $openId], $ownerRaw);
+    check('sensitive flag off ditolak', $sensOff['httpStatus'] === 503 && errorCode($sensOff) === 'sensitive_tools_disabled');
+
+    // --- create_task preview + confirm + idempotency ---
+    $countTasks = static function () use ($pdo, $boardId): int {
+        $stmt = $pdo->prepare('SELECT COUNT(*) FROM collab_tasks WHERE collab_id = ? AND deleted_at IS NULL');
+        $stmt->execute([$boardId]);
+        return (int) $stmt->fetchColumn();
+    };
+    $before = $countTasks();
+    $createArgs = [
+        'collaboration_id' => $boardId,
+        'title' => $marker . ' task one',
+        'description' => "First line\n\nSecond para",
+        'assignee_id' => $memberId,
+        'start_date' => '2027-01-01',
+        'due_date' => '2027-01-10',
+        'idempotency_key' => 'create-task-' . $suffix,
+    ];
+    $preview = callTool($srv, 'create_task', $createArgs, $ownerRaw);
+    $pv = structured($preview);
+    check('preview create_task confirmation_required', $preview['httpStatus'] === 200
+        && ($pv['status'] ?? '') === 'confirmation_required'
+        && ($pv['confirm_arguments']['confirm'] ?? null) === true
+        && ($pv['confirm_arguments']['idempotency_key'] ?? '') === $createArgs['idempotency_key']);
+    check('preview tidak mutasi', $countTasks() === $before);
+
+    $created = callTool($srv, 'create_task', [...$createArgs, 'confirm' => true], $ownerRaw);
+    $task = structured($created)['task'] ?? [];
+    $taskId = (string) ($task['id'] ?? '');
+    check('create_task confirm membuat task', $created['httpStatus'] === 200
+        && (structured($created)['status'] ?? '') === 'created'
+        && $taskId !== ''
+        && ($task['title'] ?? '') === $marker . ' task one'
+        && ($task['assignee']['id'] ?? '') === $memberId
+        && ($task['status'] ?? '') === 'open', json_encode(structured($created)));
+    check('create_task description jadi blocks', (static function () use ($pdo, $taskId): bool {
+        $stmt = $pdo->prepare('SELECT blocks_json FROM collab_tasks WHERE id = ?');
+        $stmt->execute([$taskId]);
+        $blocks = json_decode((string) $stmt->fetchColumn(), true);
+        return is_array($blocks) && count($blocks) === 2 && ($blocks[0]['type'] ?? '') === 'text';
+    })());
+
+    $replay = callTool($srv, 'create_task', [...$createArgs, 'confirm' => true], $ownerRaw);
+    check('idempotency replay hasil sama tanpa duplikat', $replay['httpStatus'] === 200
+        && (structured($replay)['task']['id'] ?? '') === $taskId
+        && (structured($replay)['idempotent_replay'] ?? null) === true
+        && $countTasks() === $before + 1);
+    $conflict = callTool($srv, 'create_task', [...$createArgs, 'title' => 'different', 'confirm' => true], $ownerRaw);
+    check('idempotency conflict payload beda', $conflict['httpStatus'] === 409 && errorCode($conflict) === 'idempotency_conflict');
+
+    // --- create_task permission/validation ---
+    $memberAssignOther = callTool($srv, 'create_task', [
+        'collaboration_id' => $boardId, 'title' => 'member assign pm', 'assignee_id' => $pmId,
+        'idempotency_key' => 'member-assign-' . $suffix, 'confirm' => true,
+    ], $memberRaw);
+    check('member tidak bisa assign ke orang lain', $memberAssignOther['httpStatus'] === 403);
+    $pmAssign = callTool($srv, 'create_task', [
+        'collaboration_id' => $boardId, 'title' => $marker . ' pm task', 'assignee_id' => $memberId,
+        'idempotency_key' => 'pm-assign-' . $suffix, 'confirm' => true,
+    ], $pmRaw);
+    check('PM bisa assign ke member', $pmAssign['httpStatus'] === 200);
+    $pmTaskId = (string) (structured($pmAssign)['task']['id'] ?? '');
+    $outsiderCreate = callTool($srv, 'create_task', [
+        'collaboration_id' => $boardId, 'title' => 'outsider', 'idempotency_key' => 'outsider-' . $suffix, 'confirm' => true,
+    ], $outsiderRaw);
+    check('outsider tidak bisa create task', $outsiderCreate['httpStatus'] === 403);
+    $badAssignee = callTool($srv, 'create_task', [
+        'collaboration_id' => $boardId, 'title' => 'bad assignee', 'assignee_id' => $outsiderId,
+        'idempotency_key' => 'bad-assignee-' . $suffix, 'confirm' => true,
+    ], $ownerRaw);
+    check('assignee bukan member ditolak', $badAssignee['httpStatus'] === 400 && errorCode($badAssignee) === 'assignee_not_member');
+    $noPlanner = callTool($srv, 'create_task', [
+        'collaboration_id' => $noPlannerId, 'title' => 'no planner', 'idempotency_key' => 'no-planner-' . $suffix, 'confirm' => true,
+    ], $ownerRaw);
+    check('planner mati ditolak', $noPlanner['httpStatus'] === 409 && errorCode($noPlanner) === 'planner_disabled');
+    $badDates = callTool($srv, 'create_task', [
+        'collaboration_id' => $boardId, 'title' => 'bad dates', 'start_date' => '2027-02-01', 'due_date' => '2027-01-01',
+        'idempotency_key' => 'bad-dates-' . $suffix, 'confirm' => true,
+    ], $ownerRaw);
+    check('start setelah due ditolak', $badDates['httpStatus'] === 400);
+    $noKey = callTool($srv, 'create_task', [
+        'collaboration_id' => $boardId, 'title' => 'no key', 'confirm' => true,
+    ], $ownerRaw);
+    check('idempotency_key wajib', $noKey['httpStatus'] === 400 && errorCode($noKey) === 'invalid_params');
+
+    // --- update / complete / reopen ---
+    $updPreview = callTool($srv, 'update_task', [
+        'task_id' => $taskId, 'title' => $marker . ' task renamed', 'idempotency_key' => 'upd-' . $suffix,
+    ], $ownerRaw);
+    check('preview update_task tidak mutasi', (structured($updPreview)['status'] ?? '') === 'confirmation_required'
+        && (static function () use ($pdo, $taskId): bool {
+            $stmt = $pdo->prepare('SELECT title FROM collab_tasks WHERE id = ?');
+            $stmt->execute([$taskId]);
+            return str_ends_with((string) $stmt->fetchColumn(), 'task one');
+        })());
+    $upd = callTool($srv, 'update_task', [
+        'task_id' => $taskId, 'title' => $marker . ' task renamed', 'due_date' => '2027-01-15',
+        'idempotency_key' => 'upd-' . $suffix, 'confirm' => true,
+    ], $ownerRaw);
+    check('update_task owner rename + reschedule', $upd['httpStatus'] === 200
+        && (structured($upd)['task']['title'] ?? '') === $marker . ' task renamed'
+        && (structured($upd)['task']['due_date'] ?? '') === '2027-01-15');
+    // Member assignee boleh reschedule task-nya, tidak boleh rename task owner.
+    $memberReschedule = callTool($srv, 'update_task', [
+        'task_id' => $taskId, 'due_date' => '2027-01-20',
+        'idempotency_key' => 'member-resched-' . $suffix, 'confirm' => true,
+    ], $memberRaw);
+    check('assignee boleh reschedule', $memberReschedule['httpStatus'] === 200);
+    $memberRename = callTool($srv, 'update_task', [
+        'task_id' => $taskId, 'title' => 'member rename',
+        'idempotency_key' => 'member-rename-' . $suffix, 'confirm' => true,
+    ], $memberRaw);
+    check('assignee bukan creator tidak boleh rename', $memberRename['httpStatus'] === 403);
+    $memberReassign = callTool($srv, 'update_task', [
+        'task_id' => $taskId, 'assignee_id' => $pmId,
+        'idempotency_key' => 'member-reassign-' . $suffix, 'confirm' => true,
+    ], $memberRaw);
+    check('member tidak boleh ganti assignee', $memberReassign['httpStatus'] === 403);
+    $pmReassign = callTool($srv, 'update_task', [
+        'task_id' => $pmTaskId, 'assignee_id' => $pmId,
+        'idempotency_key' => 'pm-reassign-' . $suffix, 'confirm' => true,
+    ], $pmRaw);
+    check('PM boleh ganti assignee', $pmReassign['httpStatus'] === 200
+        && (structured($pmReassign)['task']['assignee']['id'] ?? '') === $pmId);
+
+    $complete = callTool($srv, 'complete_task', [
+        'task_id' => $taskId, 'idempotency_key' => 'complete-' . $suffix, 'confirm' => true,
+    ], $memberRaw);
+    check('assignee complete_task', $complete['httpStatus'] === 200
+        && (structured($complete)['task']['status'] ?? '') === 'done');
+    $completeOutsider = callTool($srv, 'complete_task', [
+        'task_id' => $pmTaskId, 'idempotency_key' => 'complete-out-' . $suffix, 'confirm' => true,
+    ], $outsiderRaw);
+    check('outsider complete disembunyikan 404', $completeOutsider['httpStatus'] === 404 && errorCode($completeOutsider) === 'task_not_found');
+    $reopen = callTool($srv, 'reopen_task', [
+        'task_id' => $taskId, 'idempotency_key' => 'reopen-' . $suffix, 'confirm' => true,
+    ], $ownerRaw);
+    check('owner reopen_task', $reopen['httpStatus'] === 200
+        && (structured($reopen)['task']['status'] ?? '') === 'open');
+    $missingTask = callTool($srv, 'complete_task', [
+        'task_id' => uuid(), 'idempotency_key' => 'missing-' . $suffix, 'confirm' => true,
+    ], $ownerRaw);
+    check('task tidak ada 404', $missingTask['httpStatus'] === 404 && errorCode($missingTask) === 'task_not_found');
+
+    // --- create_collaboration ---
+    $collabArgs = [
+        'title' => $marker . ' New Collab',
+        'description' => 'Built through MCP write test',
+        'skills_needed' => [$skillMine],
+        'required_member' => 4,
+        'type' => 'portfolio',
+        'due_date' => '2027-12-01',
+        'idempotency_key' => 'create-collab-' . $suffix,
+    ];
+    $collabPreview = callTool($srv, 'create_collaboration', $collabArgs, $ownerRaw);
+    check('preview create_collaboration', (structured($collabPreview)['status'] ?? '') === 'confirmation_required');
+    $collabCreated = callTool($srv, 'create_collaboration', [...$collabArgs, 'confirm' => true], $ownerRaw);
+    $newCollab = structured($collabCreated)['collaboration'] ?? [];
+    $newCollabId = (string) ($newCollab['id'] ?? '');
+    if ($newCollabId !== '') {
+        $createdCollabIds[] = $newCollabId;
+    }
+    check('create_collaboration confirm', $collabCreated['httpStatus'] === 200
+        && $newCollabId !== ''
+        && ($newCollab['owner']['id'] ?? '') === $ownerId
+        && ($newCollab['required_member'] ?? null) === 4
+        && ($newCollab['status'] ?? '') === 'open'
+        && array_key_exists('moderation_queued', structured($collabCreated)), json_encode(structured($collabCreated)));
+    $collabReplay = callTool($srv, 'create_collaboration', [...$collabArgs, 'confirm' => true], $ownerRaw);
+    check('create_collaboration replay sama', (structured($collabReplay)['collaboration']['id'] ?? '') === $newCollabId);
+    $badSkill = callTool($srv, 'create_collaboration', [
+        'title' => $marker . ' Bad Skill', 'description' => 'x', 'skills_needed' => [$skillTheirs],
+        'required_member' => 2, 'idempotency_key' => 'bad-skill-' . $suffix, 'confirm' => true,
+    ], $ownerRaw);
+    check('skill private orang lain ditolak', $badSkill['httpStatus'] === 400);
+    $pastDue = callTool($srv, 'create_collaboration', [
+        'title' => $marker . ' Past', 'description' => 'x', 'skills_needed' => [$skillMine],
+        'required_member' => 2, 'due_date' => '2020-01-01',
+        'idempotency_key' => 'past-due-' . $suffix, 'confirm' => true,
+    ], $ownerRaw);
+    check('due_date masa lalu ditolak', $pastDue['httpStatus'] === 400);
+
+    // --- create_post ---
+    $postArgs = [
+        'content' => $marker . ' hello feed',
+        'external_url' => 'https://example.com/' . $suffix,
+        'idempotency_key' => 'create-post-' . $suffix,
+    ];
+    $postPreview = callTool($srv, 'create_post', $postArgs, $memberRaw);
+    check('preview create_post tidak mutasi', (structured($postPreview)['status'] ?? '') === 'confirmation_required'
+        && (int) $pdo->query("SELECT COUNT(*) FROM public_posts WHERE description LIKE '%{$marker} hello feed%'")->fetchColumn() === 0);
+    $postCreated = callTool($srv, 'create_post', [...$postArgs, 'confirm' => true], $memberRaw);
+    $post = structured($postCreated)['post'] ?? [];
+    $postId = (string) ($post['id'] ?? '');
+    if ($postId !== '') {
+        $createdPostIds[] = $postId;
+    }
+    check('create_post confirm', $postCreated['httpStatus'] === 200
+        && $postId !== ''
+        && ($post['content'] ?? '') === $marker . ' hello feed'
+        && array_key_exists('moderation_queued', structured($postCreated)), json_encode(structured($postCreated)));
+    $postReplay = callTool($srv, 'create_post', [...$postArgs, 'confirm' => true], $memberRaw);
+    check('create_post replay sama', (structured($postReplay)['post']['id'] ?? '') === $postId
+        && (int) $pdo->query("SELECT COUNT(*) FROM public_posts WHERE description LIKE '%{$marker} hello feed%'")->fetchColumn() === 1);
+    $badUrl = callTool($srv, 'create_post', [
+        'content' => 'x', 'external_url' => 'javascript:alert(1)',
+        'idempotency_key' => 'bad-url-' . $suffix, 'confirm' => true,
+    ], $memberRaw);
+    check('external_url non-http ditolak', $badUrl['httpStatus'] === 400);
+
+    // --- apply_to_collaboration ---
+    $applyArgs = [
+        'collaboration_id' => $openId,
+        'message' => 'I can help ' . $marker,
+        'idempotency_key' => 'apply-' . $suffix,
+    ];
+    $applyPreview = callTool($srv, 'apply_to_collaboration', $applyArgs, $outsiderRaw);
+    check('preview apply tidak mutasi', (structured($applyPreview)['status'] ?? '') === 'confirmation_required'
+        && CollabCountApplications($pdo, $openId, $outsiderId) === 0);
+    $applied = callTool($srv, 'apply_to_collaboration', [...$applyArgs, 'confirm' => true], $outsiderRaw);
+    $application = structured($applied)['application'] ?? [];
+    check('apply confirm pending, tidak auto-accept', $applied['httpStatus'] === 200
+        && ($application['status'] ?? '') === 'pending'
+        && ($application['collaboration_id'] ?? '') === $openId, json_encode(structured($applied)));
+    $applyReplay = callTool($srv, 'apply_to_collaboration', [...$applyArgs, 'confirm' => true], $outsiderRaw);
+    check('apply replay sama', (structured($applyReplay)['application']['id'] ?? '') === ($application['id'] ?? 'x'));
+    $applyAgain = callTool($srv, 'apply_to_collaboration', [
+        'collaboration_id' => $openId, 'message' => 'again',
+        'idempotency_key' => 'apply-again-' . $suffix, 'confirm' => true,
+    ], $outsiderRaw);
+    check('apply dua kali ditolak', $applyAgain['httpStatus'] === 409 && errorCode($applyAgain) === 'already_applied');
+    $applyOwn = callTool($srv, 'apply_to_collaboration', [
+        'collaboration_id' => $openId, 'idempotency_key' => 'apply-own-' . $suffix, 'confirm' => true,
+    ], $ownerRaw);
+    check('apply collab sendiri ditolak', $applyOwn['httpStatus'] === 403);
+    $applyFull = callTool($srv, 'apply_to_collaboration', [
+        'collaboration_id' => $fullId, 'idempotency_key' => 'apply-full-' . $suffix, 'confirm' => true,
+    ], $memberRaw);
+    check('apply collab penuh ditolak', $applyFull['httpStatus'] === 409 && errorCode($applyFull) === 'collaboration_full');
+    $applyClosed = callTool($srv, 'apply_to_collaboration', [
+        'collaboration_id' => $closedId, 'idempotency_key' => 'apply-closed-' . $suffix, 'confirm' => true,
+    ], $memberRaw);
+    check('apply collab tidak open ditolak', $applyClosed['httpStatus'] === 409 && errorCode($applyClosed) === 'collaboration_not_open');
+    $applyMember = callTool($srv, 'apply_to_collaboration', [
+        'collaboration_id' => $boardId, 'idempotency_key' => 'apply-member-' . $suffix, 'confirm' => true,
+    ], $memberRaw);
+    check('apply saat sudah member ditolak', $applyMember['httpStatus'] === 409);
+
+    // --- applicants (sensitive, owner only) ---
+    $applicants = callTool($srv, 'list_applicants', ['collaboration_id' => $openId, 'status' => 'pending'], $ownerRaw);
+    $items = structured($applicants)['items'] ?? [];
+    $applicantIds = array_column(array_column($items, 'applicant'), 'id');
+    check('list_applicants owner melihat pending', $applicants['httpStatus'] === 200
+        && in_array($applicantId, $applicantIds, true)
+        && in_array($outsiderId, $applicantIds, true), json_encode($items));
+    $applicantsText = (string) ($applicants['body']['result']['content'][0]['text'] ?? '');
+    check('applicants tanpa email', !str_contains($applicantsText, '@example.invalid')
+        && !str_contains($applicantsText, '"email"'));
+    $oneApplicant = null;
+    foreach ($items as $item) {
+        if (($item['applicant']['id'] ?? '') === $applicantId) {
+            $oneApplicant = $item;
+        }
+    }
+    check('applicant membawa pitch skills social publik', ($oneApplicant['message'] ?? '') === 'pitch ' . $marker
+        && ($oneApplicant['applicant']['skills'][0]['name'] ?? '') === 'Mine' . $suffix
+        && str_contains((string) ($oneApplicant['applicant']['social_links'][0]['url'] ?? ''), 'github.com'));
+    $applicantsNonOwner = callTool($srv, 'list_applicants', ['collaboration_id' => $openId], $memberRaw);
+    check('list_applicants bukan owner ditolak', $applicantsNonOwner['httpStatus'] === 403);
+    $getApplicant = callTool($srv, 'get_applicant', [
+        'collaboration_id' => $openId, 'application_id' => $existingApplicationId,
+    ], $ownerRaw);
+    check('get_applicant owner', $getApplicant['httpStatus'] === 200
+        && (structured($getApplicant)['application_id'] ?? '') === $existingApplicationId
+        && (structured($getApplicant)['status'] ?? '') === 'pending');
+    $getApplicantNonOwner = callTool($srv, 'get_applicant', [
+        'collaboration_id' => $openId, 'application_id' => $existingApplicationId,
+    ], $outsiderRaw);
+    check('get_applicant bukan owner ditolak', $getApplicantNonOwner['httpStatus'] === 403);
+    $applicantsPage = callTool($srv, 'list_applicants', ['collaboration_id' => $openId, 'limit' => 1, 'page' => 1], $ownerRaw);
+    check('list_applicants pagination', count(structured($applicantsPage)['items'] ?? []) === 1
+        && (structured($applicantsPage)['pagination']['total'] ?? 0) >= 2);
+
+    // --- legacy jalur Claude ---
+    $legacyList = $srv->handle(
+        mcpRequest('tools/list', [], true),
+        mcpHeaders('tools/list', null, $ownerRaw, true)
+    );
+    $legacyNames = array_column($legacyList['body']['result']['tools'] ?? [], 'name');
+    check('legacy tools/list memuat write', in_array('create_task', $legacyNames, true));
+    $legacyPreview = callTool($srv, 'create_post', [
+        'content' => $marker . ' legacy preview', 'idempotency_key' => 'legacy-' . $suffix,
+    ], $ownerRaw, true);
+    check('legacy preview create_post', (structured($legacyPreview)['status'] ?? '') === 'confirmation_required');
+
+    // --- audit ---
+    $auditPreview = $pdo->prepare(
+        "SELECT COUNT(*) FROM mcp_audit_logs WHERE user_id = ? AND tool_name = 'create_task' AND status = 'preview'"
+    );
+    $auditPreview->execute([$ownerId]);
+    check('audit preview tercatat', (int) $auditPreview->fetchColumn() >= 1);
+    $auditSuccess = $pdo->prepare(
+        "SELECT COUNT(*) FROM mcp_audit_logs WHERE user_id = ? AND tool_name = 'create_task' AND status = 'success' AND object_type = 'task' AND object_id = ?"
+    );
+    $auditSuccess->execute([$ownerId, $taskId]);
+    check('audit success dengan object id', (int) $auditSuccess->fetchColumn() >= 1);
+    $auditFailure = $pdo->prepare(
+        "SELECT COUNT(*) FROM mcp_audit_logs WHERE user_id = ? AND tool_name = 'create_task' AND status = 'failure' AND error_code = 'insufficient_scope'"
+    );
+    $auditFailure->execute([$ownerId]);
+    check('audit failure scope tercatat', (int) $auditFailure->fetchColumn() >= 1);
+    $auditApplicants = $pdo->prepare(
+        "SELECT COUNT(*) FROM mcp_audit_logs WHERE user_id = ? AND tool_name = 'list_applicants' AND status = 'success'"
+    );
+    $auditApplicants->execute([$ownerId]);
+    check('audit applicants tercatat', (int) $auditApplicants->fetchColumn() >= 1);
+} finally {
+    $cleanup = static function (string $sql, array $params) use ($pdo): void {
+        try {
+            $pdo->prepare($sql)->execute($params);
+        } catch (Throwable) {
+            // Tabel opsional di sebagian skema lokal.
+        }
+    };
+    $inUsers = implode(',', array_fill(0, count($userIds), '?'));
+    $allCollabIds = [...$collabIds, ...$createdCollabIds];
+    $inCollabs = implode(',', array_fill(0, count($allCollabIds), '?'));
+    foreach ($tokenIds as $tokenId) {
+        $cleanup('DELETE FROM mcp_audit_logs WHERE token_id = ?', [$tokenId]);
+        $cleanup('DELETE FROM mcp_tokens WHERE id = ?', [$tokenId]);
+    }
+    $cleanup("DELETE FROM mcp_audit_logs WHERE user_id IN ($inUsers)", $userIds);
+    $cleanup("DELETE FROM mcp_idempotency_keys WHERE user_id IN ($inUsers)", $userIds);
+    $cleanup("DELETE FROM notifications WHERE user_id IN ($inUsers) OR actor_id IN ($inUsers)", [...$userIds, ...$userIds]);
+    $cleanup(
+        "DELETE m FROM dm_messages m JOIN dm_participants p ON p.conversation_id = m.conversation_id WHERE p.user_id IN ($inUsers)",
+        $userIds
+    );
+    $cleanup(
+        "DELETE c FROM dm_conversations c JOIN dm_participants p ON p.conversation_id = c.id WHERE p.user_id IN ($inUsers)",
+        $userIds
+    );
+    $cleanup("DELETE FROM dm_participants WHERE user_id IN ($inUsers)", $userIds);
+    if ($createdPostIds !== []) {
+        $inPosts = implode(',', array_fill(0, count($createdPostIds), '?'));
+        $cleanup("DELETE FROM media_posts WHERE post_id IN ($inPosts)", $createdPostIds);
+        $cleanup("DELETE FROM public_posts WHERE id IN ($inPosts)", $createdPostIds);
+    }
+    $cleanup("DELETE FROM public_posts WHERE user_id IN ($inUsers)", $userIds);
+    $cleanup("DELETE FROM collab_tasks WHERE collab_id IN ($inCollabs)", $allCollabIds);
+    $cleanup("DELETE FROM collab_planner_roles WHERE collab_id IN ($inCollabs)", $allCollabIds);
+    $cleanup("DELETE FROM collab_planner_sections WHERE collab_id IN ($inCollabs)", $allCollabIds);
+    $cleanup("DELETE FROM collaboration_applications WHERE collab_id IN ($inCollabs)", $allCollabIds);
+    $cleanup("DELETE FROM user_collaboration WHERE collaboration_id IN ($inCollabs)", $allCollabIds);
+    $cleanup("DELETE FROM collab_skills WHERE collab_id IN ($inCollabs)", $allCollabIds);
+    $cleanup("DELETE FROM collab_media WHERE collab_id IN ($inCollabs)", $allCollabIds);
+    $cleanup("DELETE FROM collaborations WHERE id IN ($inCollabs)", $allCollabIds);
+    $cleanup("DELETE FROM user_skill WHERE user_id IN ($inUsers)", $userIds);
+    $cleanup("DELETE FROM profile_social_medias WHERE user_id IN ($inUsers)", $userIds);
+    $inSkills = implode(',', array_fill(0, count($skillIds), '?'));
+    $cleanup("DELETE FROM skills WHERE id IN ($inSkills)", $skillIds);
+    $cleanup("DELETE FROM profiles WHERE user_id IN ($inUsers)", $userIds);
+    $cleanup("DELETE FROM users WHERE id IN ($inUsers)", $userIds);
+}
+
+echo PHP_EOL . "Hasil: {$passed} passed, {$failed} failed" . PHP_EOL;
+exit($failed === 0 ? 0 : 1);
+
+function CollabCountApplications(PDO $pdo, string $collabId, string $userId): int
+{
+    $stmt = $pdo->prepare('SELECT COUNT(*) FROM collaboration_applications WHERE collab_id = ? AND user_id = ?');
+    $stmt->execute([$collabId, $userId]);
+    return (int) $stmt->fetchColumn();
+}

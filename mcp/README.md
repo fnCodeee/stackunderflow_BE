@@ -17,7 +17,7 @@ session.
   Settings -> Account -> MCP access tokens.
 - Database hanya menyimpan hash SHA-256, prefix, scope, expiry, dan
   status revoke. Token mentah hanya ditampilkan sekali saat dibuat.
-- Scope yang tersedia: `profile:read`, `collab:read`, dan `tasks:read`.
+- Scope read: `profile:read`, `collab:read`, dan `tasks:read`.
   Token lama hanya punya scope yang dipilih saat token dibuat. Buat token
   baru kalau butuh scope tambahan.
 - `get_my_profile` (`profile:read`): username, full name, bio, profile
@@ -36,7 +36,32 @@ session.
 - Setiap `tools/call` dicatat di `mcp_audit_logs` tanpa payload.
 - JWT login web ditolak di `/mcp`. Token MCP juga bukan pengganti
   JWT login web.
-- Write tools belum masuk slice ini.
+- Scope write: `tasks:write`, `collab:write`, `posts:write`, dan
+  `applications:write`. Scope sensitif: `applicants:read`. Token dan
+  koneksi OAuth lama tidak otomatis mendapat scope baru; buat token baru
+  atau reconnect dan setujui consent baru.
+- Tool tulis (`create_task`, `update_task`, `complete_task`,
+  `reopen_task`, `create_collaboration`, `create_post`,
+  `apply_to_collaboration`) hanya tampil dan jalan bila
+  `MCP_WRITE_ENABLED=1`. Panggilan tanpa `confirm=true` mengembalikan
+  preview `confirmation_required` tanpa mengubah data; ulangi persis
+  `confirm_arguments` dari preview setelah user menyetujui.
+  `idempotency_key` wajib dan sama antara preview dan confirm:
+  pengulangan confirm yang sama mengembalikan hasil tersimpan, key sama
+  dengan argumen berbeda ditolak `idempotency_conflict`.
+- Aturan planner mengikuti web: member hanya assign diri sendiri,
+  owner/PM boleh assign orang lain; judul/deskripsi hanya creator atau
+  owner; tanggal/selesai hanya assignee, owner, atau PM. Planner harus
+  aktif dan assignee harus owner atau accepted member.
+- `create_collaboration` dan `create_post` publish-first lalu masuk
+  antrean AI moderator, sama seperti jalur web. `apply_to_collaboration`
+  hasilnya pending, tidak pernah auto-accept.
+- `list_applicants` dan `get_applicant` hanya tampil dan jalan bila
+  `MCP_SENSITIVE_TOOLS_ENABLED=1`, hanya untuk owner collaboration.
+  Yang keluar pitch, status, waktu apply, profil publik, skill, dan
+  social link publik. Email tidak pernah keluar.
+- Audit mencatat status `preview` selain `success`/`failure`, tetap
+  tanpa payload.
 
 ## OAuth 2.1 untuk client MCP (Claude)
 
@@ -47,7 +72,7 @@ Authorization server backend-native, ikut `MCP_ENABLED`
   `GET /.well-known/oauth-authorization-server`. Request `/mcp` tanpa
   auth membalas 401 dengan `WWW-Authenticate` berisi
   `resource_metadata` dan scope
-  `profile:read collab:read tasks:read offline_access`.
+  `profile:read collab:read tasks:read tasks:write collab:write posts:write applications:write applicants:read offline_access`.
 - Client dikenali lewat CIMD (client_id berupa URL https dokumen
   metadata, di-fetch dengan guard SSRF dan di-cache) atau Dynamic
   Client Registration `POST /oauth/register`. Redirect URI wajib
@@ -80,6 +105,7 @@ Dari root repo backend:
 ```powershell
 php database/apply-one.php 20261212_mcp_pat_audit.sql
 php database/apply-one.php 20261212_mcp_oauth.sql
+php database/apply-one.php 20261212_mcp_write_idempotency.sql
 ```
 
 Migration aditif dan idempotent. Menjalankannya lagi akan menjawab
@@ -100,8 +126,11 @@ MCP_RESOURCE_URL=http://127.0.0.1:8000/mcp
 MCP_CONSENT_URL=http://localhost:3000/oauth/consent
 ```
 
-Restart backend lokal setelah mengubah `.env`, karena env dibaca saat
-server start. Lalu login frontend lokal, buka Settings -> Account,
+Untuk tool tulis set `MCP_WRITE_ENABLED=1`, dan untuk tool applicants
+set `MCP_SENSITIVE_TOOLS_ENABLED=1`. Restart backend lokal setelah
+mengubah `.env`, karena env dibaca saat server start. Setelah itu
+reconnect connector di Claude.ai supaya consent baru memuat scope
+write/applicants; koneksi lama tetap read-only. Lalu login frontend lokal, buka Settings -> Account,
 buat token MCP, dan salin token mentahnya sekali itu.
 
 ## Claude.ai lewat tunnel HTTPS
@@ -160,6 +189,7 @@ php scripts/test-mcp-collab-tasks.php
 php scripts/test-mcp-oauth.php
 php scripts/test-mcp-oauth-http.php
 php scripts/test-mcp-legacy.php
+php scripts/test-mcp-write.php
 ```
 
 Test Fase 1, collab/tasks, dan OAuth memakai database lokal, membuat

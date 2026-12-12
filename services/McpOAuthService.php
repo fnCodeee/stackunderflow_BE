@@ -13,7 +13,9 @@ declare(strict_types=1);
  *
  * Credential mentah tidak pernah disimpan: code, token, client secret,
  * dan request_id consent hanya disimpan sebagai hash SHA-256.
- * Scope hanya read-only plus offline_access. Tidak ada write scope.
+ * Scope read, write, applicants sensitif, plus offline_access.
+ * Token lama tidak otomatis mendapat scope baru; user harus
+ * reconnect dan menyetujui consent baru.
  *
  * Seam publiknya method per endpoint yang mengembalikan
  * {status, headers, body}; controller HTTP tinggal meneruskannya.
@@ -26,7 +28,34 @@ require_once BASE_PATH . '/services/McpTokenService.php';
 
 final class McpOAuthService
 {
-    public const SCOPES = ['profile:read', 'collab:read', 'tasks:read', 'offline_access'];
+    public const SCOPES = [
+        'profile:read', 'collab:read', 'tasks:read',
+        'tasks:write', 'collab:write', 'posts:write',
+        'applications:write', 'applicants:read',
+        'offline_access',
+    ];
+
+    /**
+     * Katalog scope untuk halaman consent: label dan penjelasan yang
+     * dibaca user sebelum menyetujui. Scope write dan applicants
+     * ditandai sensitif supaya UI bisa menonjolkannya.
+     *
+     * @return array<int, array{scope: string, label: string, description: string, sensitive: bool}>
+     */
+    public static function scopeCatalog(): array
+    {
+        return [
+            ['scope' => 'profile:read', 'label' => 'Read your profile', 'description' => 'Username, name, bio, skills, and public social links. No email.', 'sensitive' => false],
+            ['scope' => 'collab:read', 'label' => 'Read collaborations', 'description' => 'Search and view collaborations you can see.', 'sensitive' => false],
+            ['scope' => 'tasks:read', 'label' => 'Read your tasks', 'description' => 'Planner tasks assigned to you or created by you.', 'sensitive' => false],
+            ['scope' => 'tasks:write', 'label' => 'Create and update tasks', 'description' => 'Create, update, complete, and reopen planner tasks, after you confirm each change in chat.', 'sensitive' => true],
+            ['scope' => 'collab:write', 'label' => 'Create collaborations', 'description' => 'Publish new collaborations as you, after you confirm each one in chat.', 'sensitive' => true],
+            ['scope' => 'posts:write', 'label' => 'Create feed posts', 'description' => 'Publish feed posts as you, after you confirm each one in chat.', 'sensitive' => true],
+            ['scope' => 'applications:write', 'label' => 'Apply to collaborations', 'description' => 'Send pending applications as you, after you confirm each one in chat.', 'sensitive' => true],
+            ['scope' => 'applicants:read', 'label' => 'Read applicants to your collaborations', 'description' => 'See who applied to collaborations you own, including their pitch and public profile.', 'sensitive' => true],
+            ['scope' => 'offline_access', 'label' => 'Stay connected', 'description' => 'Keep the connection working without reconnecting every hour.', 'sensitive' => false],
+        ];
+    }
     public const ACCESS_PREFIX = 'uf_oat_';
     public const REFRESH_PREFIX = 'uf_ort_';
     public const CODE_PREFIX = 'uf_oac_';
@@ -312,6 +341,10 @@ final class McpOAuthService
             'is_cimd' => $client['is_cimd'],
             'scopes' => $request['scopes'],
             'scope' => implode(' ', $request['scopes']),
+            'scope_catalog' => array_values(array_filter(
+                self::scopeCatalog(),
+                static fn (array $entry): bool => in_array($entry['scope'], $request['scopes'], true)
+            )),
             'redirect_uri' => (string) $request['redirect_uri'],
             'redirect_host' => $redirectHost,
             'is_loopback_redirect' => self::isLoopbackHost($redirectHost),
@@ -803,9 +836,15 @@ final class McpOAuthService
 
         $existing = $this->clientByClientId($clientId);
         if ($existing !== null && !empty($existing['metadata_expires_at'])
-            && strtotime((string) $existing['metadata_expires_at']) > time()) {
+            && strtotime((string) $existing['metadata_expires_at']) > time()
+            && array_diff(self::SCOPES, $existing['scopes']) === []) {
             return [$existing, null];
         }
+        // Cache yang scope-nya belum memuat scope server terbaru
+        // (mis. setelah scope write ditambah) di-fetch ulang sekali,
+        // supaya client CIMD lama bisa reconnect dengan scope baru
+        // tanpa menunggu cache kedaluwarsa. Fetch gagal tetap memakai
+        // cache lama lewat cimdFetchFailure.
 
         $resolver = $this->deps['cimdResolver'] ?? null;
         $ips = is_callable($resolver)

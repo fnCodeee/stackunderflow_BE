@@ -76,7 +76,7 @@ $config = [
     'resource_url' => 'http://127.0.0.1:8000/mcp',
     'consent_url' => 'http://localhost:3000/oauth/consent',
 ];
-$allScopes = 'profile:read collab:read tasks:read offline_access';
+$allScopes = 'profile:read collab:read tasks:read tasks:write collab:write posts:write applications:write applicants:read offline_access';
 
 try {
     $migrationSql = (string) file_get_contents(BASE_PATH . '/database/migrations/20261212_mcp_oauth.sql');
@@ -103,7 +103,7 @@ try {
     $prm = $oauth->protectedResourceMetadata();
     check('protected resource metadata', ($prm['resource'] ?? '') === $config['resource_url']
         && ($prm['authorization_servers'][0] ?? '') === $config['issuer_url']
-        && ($prm['scopes_supported'] ?? []) === ['profile:read', 'collab:read', 'tasks:read', 'offline_access']
+        && ($prm['scopes_supported'] ?? []) === ['profile:read', 'collab:read', 'tasks:read', 'tasks:write', 'collab:write', 'posts:write', 'applications:write', 'applicants:read', 'offline_access']
         && ($prm['bearer_methods_supported'] ?? []) === ['header']);
     $asm = $oauth->authorizationServerMetadata();
     check('authorization server metadata', ($asm['issuer'] ?? '') === $config['issuer_url']
@@ -213,7 +213,7 @@ try {
     check('consent info client/scope/host/expiry', $info['status'] === 200
         && ($info['body']['client_name'] ?? '') === 'Claude test ' . $suffix
         && ($info['body']['redirect_host'] ?? '') === 'claude.ai'
-        && ($info['body']['scopes'] ?? []) === ['profile:read', 'collab:read', 'tasks:read', 'offline_access']
+        && ($info['body']['scopes'] ?? []) === ['profile:read', 'collab:read', 'tasks:read', 'tasks:write', 'collab:write', 'posts:write', 'applications:write', 'applicants:read', 'offline_access']
         && !empty($info['body']['expires_at']));
     check('approve mengembalikan code + state + iss', $approve['status'] === 200
         && is_string($codeQuery['code'] ?? null)
@@ -618,7 +618,7 @@ try {
 
     $unauth = $server->handle($mcpRequest('tools/list'), $mcpHeaders('tools/list', null, null));
     $expectedWww = 'Bearer resource_metadata="http://127.0.0.1:8000/.well-known/oauth-protected-resource/mcp", '
-        . 'scope="profile:read collab:read tasks:read offline_access"';
+        . 'scope="profile:read collab:read tasks:read tasks:write collab:write posts:write applications:write applicants:read offline_access"';
     check('MCP tanpa auth 401 + WWW-Authenticate discovery', $unauth['httpStatus'] === 401
         && ($unauth['headers']['WWW-Authenticate'] ?? '') === $expectedWww,
         (string) ($unauth['headers']['WWW-Authenticate'] ?? ''));

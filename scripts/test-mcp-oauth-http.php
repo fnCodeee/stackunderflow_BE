@@ -111,7 +111,7 @@ try {
         'grant_types' => ['authorization_code', 'refresh_token'],
         'response_types' => ['code'],
         'token_endpoint_auth_method' => 'none',
-        'scope' => 'profile:read collab:read tasks:read offline_access',
+        'scope' => 'profile:read collab:read tasks:read tasks:write collab:write posts:write applications:write applicants:read offline_access',
     ]));
     check('HTTP DCR register', $reg['status'] === 201 && !empty($reg['json']['client_id']), $reg['body']);
     $clientId = (string) $reg['json']['client_id'];
@@ -122,7 +122,7 @@ try {
         'response_type' => 'code',
         'client_id' => $clientId,
         'redirect_uri' => 'https://claude.ai/api/mcp/auth_callback',
-        'scope' => 'profile:read collab:read tasks:read offline_access',
+        'scope' => 'profile:read collab:read tasks:read tasks:write collab:write posts:write applications:write applicants:read offline_access',
         'state' => 'http-state',
         'code_challenge' => $challenge,
         'code_challenge_method' => 'S256',

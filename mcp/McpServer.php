@@ -3,10 +3,11 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/../utils/CorsPolicy.php';
+require_once __DIR__ . '/McpDomainException.php';
 
 /**
  * mcp/McpServer.php
- * Handler MCP stateless Fase 0 + Fase 1 slice pertama (dev lokal).
+ * Handler MCP stateless Fase 0 + Fase 1 read + write/applicants (dev lokal).
  *
  * Seam publiknya handle(): terima JSON-RPC yang sudah terdecode, header
  * HTTP huruf kecil, config, dan dependency callable dari controller.
@@ -14,7 +15,7 @@ require_once __DIR__ . '/../utils/CorsPolicy.php';
  *
  * Auth:
  * - Access token OAuth berawalan uf_oat_ divalidasi service layer
- *   (audience resource MCP, consent, scope read-only).
+ *   (audience resource MCP, consent, scope per tool).
  * - PAT database berawalan uf_mcp_ divalidasi service layer. Scope
  *   menentukan tool yang terlihat dan boleh dipanggil.
  * - Token dev env Fase 0 tetap ada khusus non-production untuk tool
@@ -31,8 +32,11 @@ require_once __DIR__ . '/../utils/CorsPolicy.php';
  * dipakai config/cors.php untuk preflight OPTIONS dan header CORS
  * endpoint discovery/OAuth, lewat method statis di class ini.
  *
- * Setiap tools/call diaudit lewat dependency audit, sukses maupun gagal,
- * tanpa payload.
+ * Setiap tools/call diaudit lewat dependency audit, sukses, gagal,
+ * maupun preview konfirmasi, tanpa payload. Tool tulis butuh flag
+ * write_enabled dan tool applicants butuh sensitive_tools_enabled,
+ * selain scope masing-masing; keduanya disembunyikan dari tools/list
+ * saat flag mati dan tetap ditolak saat dipanggil langsung.
  *
  * Kompatibilitas legacy: client MCP lama (Claude.ai) memakai lifecycle
  * initialize + notifications/initialized, ping, dan tools/list|call
@@ -46,7 +50,7 @@ require_once __DIR__ . '/../utils/CorsPolicy.php';
 final class McpServer
 {
     public const PROTOCOL_VERSION = '2026-07-28';
-    public const VERSION = '0.3.0-dev';
+    public const VERSION = '0.4.0-dev';
 
     /** Versi legacy yang dinegosiasi apa adanya saat initialize. */
     public const LEGACY_PROTOCOL_VERSIONS = [
@@ -63,7 +67,28 @@ final class McpServer
         'get_collaboration' => 'collab:read',
         'list_my_collaborations' => 'collab:read',
         'list_my_tasks' => 'tasks:read',
+        'create_task' => 'tasks:write',
+        'update_task' => 'tasks:write',
+        'complete_task' => 'tasks:write',
+        'reopen_task' => 'tasks:write',
+        'create_collaboration' => 'collab:write',
+        'create_post' => 'posts:write',
+        'apply_to_collaboration' => 'applications:write',
+        'list_applicants' => 'applicants:read',
+        'get_applicant' => 'applicants:read',
     ];
+
+    /** Tool tulis: butuh MCP_WRITE_ENABLED selain scope-nya. */
+    private const WRITE_TOOLS = [
+        'create_task', 'update_task', 'complete_task', 'reopen_task',
+        'create_collaboration', 'create_post', 'apply_to_collaboration',
+    ];
+
+    /** Tool sensitif: butuh MCP_SENSITIVE_TOOLS_ENABLED selain scope. */
+    private const SENSITIVE_TOOLS = ['list_applicants', 'get_applicant'];
+
+    /** Semua scope yang diiklankan ke client OAuth (challenge 401). */
+    public const ADVERTISED_SCOPES = 'profile:read collab:read tasks:read tasks:write collab:write posts:write applications:write applicants:read offline_access';
 
     /** @var array<string, mixed> */
     private array $config;
@@ -81,7 +106,7 @@ final class McpServer
      * @param array<string, mixed> $config
      * @param array<string, callable> $deps authenticatePat, authenticateOAuth, getMyProfile,
      *        searchCollaborations, getCollaboration, listMyCollaborations,
-     *        listMyTasks, audit
+     *        listMyTasks, writeTool, listApplicants, getApplicant, audit
      */
     public function __construct(array $config, array $deps = [])
     {
@@ -643,7 +668,7 @@ final class McpServer
 
     private function instructions(): string
     {
-        return 'Underflow MCP. Diagnostic tools need no data scope. Data tools need an OAuth access token or personal access token: profile:read for get_my_profile, collab:read for collaboration tools, tasks:read for list_my_tasks. Results contain safe fields only.';
+        return 'Underflow MCP. Diagnostic tools need no data scope. Read tools need profile:read, collab:read, or tasks:read. Write tools need tasks:write, collab:write, posts:write, or applications:write plus the server write flag; they first return a confirmation_required preview and only change data when repeated with confirm=true and the same idempotency_key. Applicant tools need applicants:read plus the sensitive-tools flag and only work for the collaboration owner. Results contain safe fields only.';
     }
 
     /** @return array<string, mixed> */
@@ -847,7 +872,272 @@ final class McpServer
             ];
         }
 
+        if (!empty($this->config['write_enabled'])) {
+            $tools = array_merge($tools, $this->writeTools());
+        }
+        if (!empty($this->config['sensitive_tools_enabled'])
+            && in_array('applicants:read', $this->scopes(), true)) {
+            $tools = array_merge($tools, $this->applicantTools());
+        }
+
         return $tools;
+    }
+
+    /**
+     * Definisi tool tulis yang scope-nya dimiliki token. Semua tool
+     * tulis memakai pola yang sama: panggilan pertama tanpa
+     * confirm=true mengembalikan preview confirmation_required tanpa
+     * mengubah data; ulangi dengan confirm_arguments dari preview
+     * (termasuk idempotency_key yang sama) untuk mengeksekusi.
+     *
+     * @return array<int, array<string, mixed>>
+     */
+    private function writeTools(): array
+    {
+        $annotations = [
+            'readOnlyHint' => false,
+            'destructiveHint' => false,
+            'idempotentHint' => true,
+            'openWorldHint' => false,
+        ];
+        $confirm = [
+            'type' => 'boolean',
+            'default' => false,
+            'description' => 'Leave false or omitted to get a confirmation_required preview that changes nothing. Set true only after the user approves the preview, repeating the exact confirm_arguments from that preview.',
+        ];
+        $idempotencyKey = [
+            'type' => 'string',
+            'minLength' => 8,
+            'maxLength' => 128,
+            'description' => 'Unique key for this exact request, reused unchanged between preview and confirm. Repeating a confirmed call with the same key and arguments returns the stored result instead of duplicating it.',
+        ];
+        $outputSchema = [
+            'type' => 'object',
+            'properties' => [
+                'status' => ['type' => 'string'],
+                'idempotent_replay' => ['type' => 'boolean'],
+            ],
+            'required' => ['status'],
+            'additionalProperties' => true,
+        ];
+        $tools = [];
+
+        if (in_array('tasks:write', $this->scopes(), true)) {
+            $tools[] = [
+                'name' => 'create_task',
+                'title' => 'Create a planner task',
+                'description' => 'Create a task in a collaboration planner the token owner belongs to. Members can only assign themselves; the owner or a PM can assign other members. The planner must be enabled. Without confirm=true this returns a confirmation_required preview and changes nothing.',
+                'inputSchema' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'collaboration_id' => ['type' => 'string', 'format' => 'uuid'],
+                        'title' => ['type' => 'string', 'minLength' => 1, 'maxLength' => 200],
+                        'description' => ['type' => 'string', 'maxLength' => 4000, 'description' => 'Optional task notes, stored as planner text blocks.'],
+                        'assignee_id' => ['type' => 'string', 'format' => 'uuid', 'description' => 'Defaults to the token owner. Must be the owner or an accepted member.'],
+                        'start_date' => ['type' => 'string', 'format' => 'date', 'description' => 'YYYY-MM-DD, needs due_date.'],
+                        'due_date' => ['type' => 'string', 'format' => 'date', 'description' => 'YYYY-MM-DD.'],
+                        'status' => ['type' => 'string', 'enum' => ['open', 'done'], 'default' => 'open'],
+                        'idempotency_key' => $idempotencyKey,
+                        'confirm' => $confirm,
+                    ],
+                    'required' => ['collaboration_id', 'title', 'idempotency_key'],
+                    'additionalProperties' => false,
+                ],
+                'outputSchema' => $outputSchema,
+                'annotations' => $annotations,
+            ];
+            $tools[] = [
+                'name' => 'update_task',
+                'title' => 'Update a planner task',
+                'description' => 'Patch one planner task. Title and description can only change by the task creator or collaboration owner; assignee only by the owner or a PM; dates and status by the assignee, owner, or a PM. Sending description replaces the task notes; null clears them. Without confirm=true this returns a confirmation_required preview and changes nothing.',
+                'inputSchema' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'task_id' => ['type' => 'string', 'format' => 'uuid'],
+                        'title' => ['type' => 'string', 'minLength' => 1, 'maxLength' => 200],
+                        'description' => ['type' => ['string', 'null'], 'maxLength' => 4000],
+                        'assignee_id' => ['type' => ['string', 'null'], 'format' => 'uuid', 'description' => 'Null unassigns the task.'],
+                        'start_date' => ['type' => ['string', 'null'], 'format' => 'date'],
+                        'due_date' => ['type' => ['string', 'null'], 'format' => 'date', 'description' => 'Null clears the due date and the start date.'],
+                        'status' => ['type' => 'string', 'enum' => ['open', 'done']],
+                        'idempotency_key' => $idempotencyKey,
+                        'confirm' => $confirm,
+                    ],
+                    'required' => ['task_id', 'idempotency_key'],
+                    'additionalProperties' => false,
+                ],
+                'outputSchema' => $outputSchema,
+                'annotations' => $annotations,
+            ];
+            foreach ([
+                ['complete_task', 'Complete a planner task', 'Mark one planner task done. Only the assignee, the collaboration owner, or a PM can do this.'],
+                ['reopen_task', 'Reopen a planner task', 'Mark one done planner task open again. Only the assignee, the collaboration owner, or a PM can do this.'],
+            ] as [$name, $title, $description]) {
+                $tools[] = [
+                    'name' => $name,
+                    'title' => $title,
+                    'description' => $description . ' Without confirm=true this returns a confirmation_required preview and changes nothing.',
+                    'inputSchema' => [
+                        'type' => 'object',
+                        'properties' => [
+                            'task_id' => ['type' => 'string', 'format' => 'uuid'],
+                            'idempotency_key' => $idempotencyKey,
+                            'confirm' => $confirm,
+                        ],
+                        'required' => ['task_id', 'idempotency_key'],
+                        'additionalProperties' => false,
+                    ],
+                    'outputSchema' => $outputSchema,
+                    'annotations' => $annotations,
+                ];
+            }
+        }
+
+        if (in_array('collab:write', $this->scopes(), true)) {
+            $tools[] = [
+                'name' => 'create_collaboration',
+                'title' => 'Create a collaboration',
+                'description' => 'Publish a new open collaboration owned by the token owner, then queue it for AI moderation like a web-created collaboration. required_member counts the owner as the first member. skills_needed holds skill ids, for example from search_collaborations results. Without confirm=true this returns a confirmation_required preview and changes nothing.',
+                'inputSchema' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'title' => ['type' => 'string', 'minLength' => 1, 'maxLength' => 200],
+                        'description' => ['type' => 'string', 'minLength' => 1, 'maxLength' => 4000],
+                        'skills_needed' => [
+                            'type' => 'array',
+                            'items' => ['type' => 'string', 'format' => 'uuid'],
+                            'minItems' => 1,
+                            'maxItems' => 10,
+                        ],
+                        'required_member' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 10, 'description' => 'Total seats including the owner.'],
+                        'type' => ['type' => 'string', 'enum' => ['coursework', 'portfolio', 'product'], 'default' => 'coursework'],
+                        'due_date' => ['type' => 'string', 'format' => 'date', 'description' => 'YYYY-MM-DD, not in the past.'],
+                        'idempotency_key' => $idempotencyKey,
+                        'confirm' => $confirm,
+                    ],
+                    'required' => ['title', 'description', 'skills_needed', 'required_member', 'idempotency_key'],
+                    'additionalProperties' => false,
+                ],
+                'outputSchema' => $outputSchema,
+                'annotations' => $annotations,
+            ];
+        }
+
+        if (in_array('posts:write', $this->scopes(), true)) {
+            $tools[] = [
+                'name' => 'create_post',
+                'title' => 'Create a feed post',
+                'description' => 'Publish a text post to the Underflow feed as the token owner, then queue it for AI moderation like a web-created post. Media upload is not supported here. Without confirm=true this returns a confirmation_required preview and changes nothing.',
+                'inputSchema' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'content' => ['type' => 'string', 'minLength' => 1, 'maxLength' => 4000],
+                        'external_url' => ['type' => 'string', 'format' => 'uri', 'maxLength' => 255, 'description' => 'Optional http or https link.'],
+                        'idempotency_key' => $idempotencyKey,
+                        'confirm' => $confirm,
+                    ],
+                    'required' => ['content', 'idempotency_key'],
+                    'additionalProperties' => false,
+                ],
+                'outputSchema' => $outputSchema,
+                'annotations' => $annotations,
+            ];
+        }
+
+        if (in_array('applications:write', $this->scopes(), true)) {
+            $tools[] = [
+                'name' => 'apply_to_collaboration',
+                'title' => 'Apply to a collaboration',
+                'description' => 'Send a pending application to an open collaboration as the token owner. The owner decides; applying never joins the project automatically. Without confirm=true this returns a confirmation_required preview and changes nothing.',
+                'inputSchema' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'collaboration_id' => ['type' => 'string', 'format' => 'uuid'],
+                        'message' => ['type' => 'string', 'maxLength' => 1000, 'description' => 'Optional pitch to the owner.'],
+                        'idempotency_key' => $idempotencyKey,
+                        'confirm' => $confirm,
+                    ],
+                    'required' => ['collaboration_id', 'idempotency_key'],
+                    'additionalProperties' => false,
+                ],
+                'outputSchema' => $outputSchema,
+                'annotations' => $annotations,
+            ];
+        }
+
+        return $tools;
+    }
+
+    /** @return array<int, array<string, mixed>> */
+    private function applicantTools(): array
+    {
+        $annotations = [
+            'readOnlyHint' => true,
+            'destructiveHint' => false,
+            'idempotentHint' => true,
+            'openWorldHint' => false,
+        ];
+        $applicantSchema = [
+            'type' => 'object',
+            'properties' => [
+                'application_id' => ['type' => 'string'],
+                'status' => ['type' => 'string', 'enum' => ['pending', 'accepted', 'declined', 'withdrawn']],
+                'message' => ['type' => ['string', 'null']],
+                'applied_at' => ['type' => ['string', 'null']],
+                'applicant' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'id' => ['type' => 'string'],
+                        'username' => ['type' => 'string'],
+                        'display_name' => ['type' => 'string'],
+                        'bio' => ['type' => 'string'],
+                        'photo_url' => ['type' => 'string'],
+                        'skills' => ['type' => 'array', 'items' => ['type' => 'object']],
+                        'social_links' => ['type' => 'array', 'items' => ['type' => 'object']],
+                    ],
+                    'required' => ['id', 'username', 'display_name', 'bio', 'photo_url', 'skills', 'social_links'],
+                    'additionalProperties' => false,
+                ],
+            ],
+            'required' => ['application_id', 'status', 'message', 'applied_at', 'applicant'],
+            'additionalProperties' => false,
+        ];
+        return [
+            [
+                'name' => 'list_applicants',
+                'title' => 'List applicants to my collaboration',
+                'description' => 'List applications to a collaboration the token owner owns, pending first. Returns the pitch, status, applied time, and the applicant public profile, skills, and public social links. No email or internal account fields. Only the collaboration owner can use this.',
+                'inputSchema' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'collaboration_id' => ['type' => 'string', 'format' => 'uuid'],
+                        'status' => ['type' => 'string', 'enum' => ['pending', 'accepted', 'declined', 'withdrawn', 'all'], 'default' => 'all'],
+                        'page' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 1000, 'default' => 1],
+                        'limit' => ['type' => 'integer', 'minimum' => 1, 'maximum' => 50, 'default' => 20],
+                    ],
+                    'required' => ['collaboration_id'],
+                    'additionalProperties' => false,
+                ],
+                'outputSchema' => $this->pageSchema($applicantSchema),
+                'annotations' => $annotations,
+            ],
+            [
+                'name' => 'get_applicant',
+                'title' => 'Get one applicant',
+                'description' => 'Get one application to a collaboration the token owner owns, by application_id from list_applicants. Same safe fields as list_applicants. Only the collaboration owner can use this.',
+                'inputSchema' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'collaboration_id' => ['type' => 'string', 'format' => 'uuid'],
+                        'application_id' => ['type' => 'string', 'format' => 'uuid'],
+                    ],
+                    'required' => ['collaboration_id', 'application_id'],
+                    'additionalProperties' => false,
+                ],
+                'outputSchema' => $applicantSchema,
+                'annotations' => $annotations,
+            ],
+        ];
     }
 
     /**
@@ -889,7 +1179,7 @@ final class McpServer
             $structured = [
                 'message' => mb_substr(trim($message), 0, 200),
                 'protocolVersion' => self::PROTOCOL_VERSION,
-                'phase' => 'fase-1-dev',
+                'phase' => 'fase-2-dev',
             ];
             $this->audit($params, $headers, 'success', null);
             return $this->toolResult($id, $structured);
@@ -900,7 +1190,7 @@ final class McpServer
                 'name' => 'underflow-mcp',
                 'version' => self::VERSION,
                 'protocolVersion' => self::PROTOCOL_VERSION,
-                'phase' => 'fase-1-dev',
+                'phase' => 'fase-2-dev',
                 'writeEnabled' => !empty($this->config['write_enabled']),
                 'sensitiveToolsEnabled' => !empty($this->config['sensitive_tools_enabled']),
                 'resourceUrl' => (string) ($this->config['resource_url'] ?? ''),
@@ -911,6 +1201,14 @@ final class McpServer
 
         if ($name === 'get_my_profile') {
             return $this->callGetMyProfile($id, $params, $headers, $arguments);
+        }
+
+        if (in_array($name, self::WRITE_TOOLS, true)) {
+            return $this->callWriteTool($id, $params, $headers, $name, $arguments);
+        }
+
+        if (in_array($name, self::SENSITIVE_TOOLS, true)) {
+            return $this->callApplicantTool($id, $params, $headers, $name, $arguments);
         }
 
         if (isset(self::TOOL_SCOPES[$name])) {
@@ -1027,6 +1325,372 @@ final class McpServer
         $objectId = $name === 'get_collaboration' ? (string) $normalized['id'] : null;
         $this->audit($params, $headers, 'success', null, $objectType, $objectId);
         return $this->toolResult($id, $result);
+    }
+
+    /**
+     * Tool tulis: scope, flag write, argumen, lalu service layer.
+     * Preview (confirm bukan true) diaudit sebagai status preview;
+     * eksekusi dan replay sebagai success; penolakan sebagai failure.
+     *
+     * @param array<string, mixed> $params
+     * @param array<string, string> $headers
+     * @param array<string, mixed> $arguments
+     * @return array{httpStatus: int, headers: array<string, string>, body: array<string, mixed>}
+     */
+    private function callWriteTool(int|string|null $id, array $params, array $headers, string $name, array $arguments): array
+    {
+        $scope = self::TOOL_SCOPES[$name];
+        if (!in_array($scope, $this->scopes(), true)) {
+            $this->audit($params, $headers, 'failure', 'insufficient_scope');
+            return $this->error($id, 403, -32001, $scope . ' scope is required. Reconnect the connector or create a new token with this scope; existing tokens do not gain it.', 'insufficient_scope');
+        }
+        if (empty($this->config['write_enabled'])) {
+            $this->audit($params, $headers, 'failure', 'write_disabled');
+            return $this->error($id, 503, -32000, 'MCP write tools are disabled on this server (MCP_WRITE_ENABLED is off)', 'write_disabled');
+        }
+        $userId = $this->auth['user_id'] ?? null;
+        if (!is_string($userId) || $userId === '') {
+            $this->audit($params, $headers, 'failure', 'user_token_required');
+            return $this->error($id, 403, -32001, 'A user token (OAuth or personal access token) is required for this tool', 'user_token_required');
+        }
+        [$normalized, $validationError] = $this->validateWriteArgs($name, $arguments);
+        if ($validationError !== null || $normalized === null) {
+            $this->audit($params, $headers, 'failure', 'invalid_params');
+            return $this->error($id, 400, -32602, $validationError ?? 'Invalid arguments', 'invalid_params');
+        }
+        $handler = $this->deps['writeTool'] ?? null;
+        if (!is_callable($handler)) {
+            $this->audit($params, $headers, 'failure', 'service_unavailable');
+            return $this->error($id, 503, -32000, 'Service is unavailable', 'service_unavailable');
+        }
+        try {
+            $result = $handler($userId, $name, $normalized);
+        } catch (McpDomainException $e) {
+            $this->audit($params, $headers, 'failure', $e->errorCode);
+            return $this->error($id, $e->httpStatus, -32000, $e->getMessage(), $e->errorCode);
+        } catch (Throwable $e) {
+            error_log('[MCP WRITE] ' . $name . ' ' . $e->getMessage());
+            $this->audit($params, $headers, 'failure', 'service_unavailable');
+            return $this->error($id, 503, -32000, 'Service is unavailable', 'service_unavailable');
+        }
+        if (!is_array($result)) {
+            $this->audit($params, $headers, 'failure', 'service_unavailable');
+            return $this->error($id, 503, -32000, 'Service is unavailable', 'service_unavailable');
+        }
+        [$result, $objectType, $objectId] = $this->extractAuditObject($result);
+        $isPreview = ($result['status'] ?? '') === 'confirmation_required';
+        $isReplay = ($result['idempotent_replay'] ?? false) === true;
+        $this->audit(
+            $params,
+            $headers,
+            $isPreview ? 'preview' : 'success',
+            $isReplay ? 'idempotent_replay' : null,
+            $objectType,
+            $objectId
+        );
+        return $this->toolResult($id, $result);
+    }
+
+    /**
+     * Tool applicants sensitif: scope applicants:read, flag sensitif,
+     * lalu service layer yang menegakkan owner-only.
+     *
+     * @param array<string, mixed> $params
+     * @param array<string, string> $headers
+     * @param array<string, mixed> $arguments
+     * @return array{httpStatus: int, headers: array<string, string>, body: array<string, mixed>}
+     */
+    private function callApplicantTool(int|string|null $id, array $params, array $headers, string $name, array $arguments): array
+    {
+        if (!in_array('applicants:read', $this->scopes(), true)) {
+            $this->audit($params, $headers, 'failure', 'insufficient_scope');
+            return $this->error($id, 403, -32001, 'applicants:read scope is required. Reconnect the connector or create a new token with this scope; existing tokens do not gain it.', 'insufficient_scope');
+        }
+        if (empty($this->config['sensitive_tools_enabled'])) {
+            $this->audit($params, $headers, 'failure', 'sensitive_tools_disabled');
+            return $this->error($id, 503, -32000, 'MCP sensitive tools are disabled on this server (MCP_SENSITIVE_TOOLS_ENABLED is off)', 'sensitive_tools_disabled');
+        }
+        $userId = $this->auth['user_id'] ?? null;
+        if (!is_string($userId) || $userId === '') {
+            $this->audit($params, $headers, 'failure', 'user_token_required');
+            return $this->error($id, 403, -32001, 'A user token (OAuth or personal access token) is required for this tool', 'user_token_required');
+        }
+        [$normalized, $validationError] = $this->validateApplicantArgs($name, $arguments);
+        if ($validationError !== null || $normalized === null) {
+            $this->audit($params, $headers, 'failure', 'invalid_params');
+            return $this->error($id, 400, -32602, $validationError ?? 'Invalid arguments', 'invalid_params');
+        }
+        $handler = $this->deps[$name === 'list_applicants' ? 'listApplicants' : 'getApplicant'] ?? null;
+        if (!is_callable($handler)) {
+            $this->audit($params, $headers, 'failure', 'service_unavailable');
+            return $this->error($id, 503, -32000, 'Service is unavailable', 'service_unavailable');
+        }
+        try {
+            $result = $handler($userId, $normalized);
+        } catch (McpDomainException $e) {
+            $this->audit($params, $headers, 'failure', $e->errorCode);
+            return $this->error($id, $e->httpStatus, -32000, $e->getMessage(), $e->errorCode);
+        } catch (Throwable $e) {
+            error_log('[MCP APPLICANTS] ' . $name . ' ' . $e->getMessage());
+            $this->audit($params, $headers, 'failure', 'service_unavailable');
+            return $this->error($id, 503, -32000, 'Service is unavailable', 'service_unavailable');
+        }
+        if (!is_array($result)) {
+            $this->audit($params, $headers, 'failure', 'service_unavailable');
+            return $this->error($id, 503, -32000, 'Service is unavailable', 'service_unavailable');
+        }
+        [$result, $objectType, $objectId] = $this->extractAuditObject($result);
+        $this->audit($params, $headers, 'success', null, $objectType, $objectId);
+        return $this->toolResult($id, $result);
+    }
+
+    /**
+     * Ambil metadata audit internal (_audit) dari hasil service dan
+     * buang dari payload yang dikirim ke client.
+     *
+     * @param array<string, mixed> $result
+     * @return array{0: array<string, mixed>, 1: string|null, 2: string|null}
+     */
+    private function extractAuditObject(array $result): array
+    {
+        $audit = is_array($result['_audit'] ?? null) ? $result['_audit'] : [];
+        unset($result['_audit']);
+        if (is_array($result['summary'] ?? null)) {
+            if ($audit === [] && is_array($result['summary']['_audit'] ?? null)) {
+                $audit = $result['summary']['_audit'];
+            }
+            unset($result['summary']['_audit']);
+        }
+        $objectType = isset($audit['object_type']) && is_string($audit['object_type'])
+            ? $audit['object_type']
+            : null;
+        $objectId = isset($audit['object_id']) && is_string($audit['object_id'])
+            ? $audit['object_id']
+            : null;
+        return [$result, $objectType, $objectId];
+    }
+
+    /**
+     * Validasi bentuk argumen tool tulis. Kunci asing ditolak, nilai
+     * null pada field patch dipertahankan (artinya hapus/kosongkan).
+     *
+     * @param array<string, mixed> $arguments
+     * @return array{0: array<string, mixed>|null, 1: string|null}
+     */
+    private function validateWriteArgs(string $name, array $arguments): array
+    {
+        $allowed = match ($name) {
+            'create_task' => ['collaboration_id', 'title', 'description', 'assignee_id', 'start_date', 'due_date', 'status', 'idempotency_key', 'confirm'],
+            'update_task' => ['task_id', 'title', 'description', 'assignee_id', 'start_date', 'due_date', 'status', 'idempotency_key', 'confirm'],
+            'complete_task', 'reopen_task' => ['task_id', 'idempotency_key', 'confirm'],
+            'create_collaboration' => ['title', 'description', 'skills_needed', 'required_member', 'type', 'due_date', 'idempotency_key', 'confirm'],
+            'create_post' => ['content', 'external_url', 'idempotency_key', 'confirm'],
+            'apply_to_collaboration' => ['collaboration_id', 'message', 'idempotency_key', 'confirm'],
+            default => [],
+        };
+        foreach (array_keys($arguments) as $key) {
+            if (!in_array($key, $allowed, true)) {
+                return [null, 'Unknown argument for ' . $name];
+            }
+        }
+
+        $key = $arguments['idempotency_key'] ?? null;
+        if (!is_string($key) || preg_match('/^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$/', $key) !== 1) {
+            return [null, 'idempotency_key is required: 8 to 128 characters of letters, digits, dot, underscore, colon, or hyphen'];
+        }
+        $confirm = $arguments['confirm'] ?? false;
+        if (!is_bool($confirm)) {
+            return [null, 'confirm must be a boolean'];
+        }
+        $out = ['idempotency_key' => $key, 'confirm' => $confirm];
+
+        foreach (['collaboration_id', 'task_id'] as $field) {
+            if (!in_array($field, $allowed, true)) {
+                continue;
+            }
+            $value = $arguments[$field] ?? null;
+            if (!is_string($value) || !$this->isUuid($value)) {
+                return [null, $field . ' must be a UUID'];
+            }
+            $out[$field] = $value;
+        }
+
+        $requiredText = match ($name) {
+            'create_task', 'create_collaboration' => ['title' => 200],
+            'create_post' => ['content' => 4000],
+            default => [],
+        };
+        if ($name === 'create_collaboration') {
+            $requiredText['description'] = 4000;
+        }
+        foreach ($requiredText as $field => $max) {
+            $value = $arguments[$field] ?? null;
+            if (!is_string($value) || trim($value) === '' || mb_strlen(trim($value)) > $max) {
+                return [null, $field . ' is required, at most ' . $max . ' characters'];
+            }
+            $out[$field] = trim($value);
+        }
+        if ($name === 'update_task' && array_key_exists('title', $arguments)) {
+            $value = $arguments['title'];
+            if (!is_string($value) || trim($value) === '' || mb_strlen(trim($value)) > 200) {
+                return [null, 'title must be 1 to 200 characters'];
+            }
+            $out['title'] = trim($value);
+        }
+
+        if (in_array('description', $allowed, true) && $name !== 'create_collaboration'
+            && array_key_exists('description', $arguments)) {
+            $value = $arguments['description'];
+            if ($value !== null && (!is_string($value) || mb_strlen($value) > 4000)) {
+                return [null, 'description must be a string of at most 4000 characters, or null'];
+            }
+            $out['description'] = $value === null ? null : trim($value);
+        }
+        if ($name === 'apply_to_collaboration' && array_key_exists('message', $arguments)) {
+            $value = $arguments['message'];
+            if ($value !== null && (!is_string($value) || mb_strlen($value) > 1000)) {
+                return [null, 'message must be a string of at most 1000 characters'];
+            }
+            if (is_string($value) && trim($value) !== '') {
+                $out['message'] = trim($value);
+            }
+        }
+
+        if (in_array('assignee_id', $allowed, true) && array_key_exists('assignee_id', $arguments)) {
+            $value = $arguments['assignee_id'];
+            if ($value !== null && (!is_string($value) || !$this->isUuid($value))) {
+                return [null, 'assignee_id must be a user UUID or null'];
+            }
+            if ($name === 'create_task' && $value === null) {
+                // Null saat create berarti assignee default (pemilik token).
+            } else {
+                $out['assignee_id'] = $value;
+            }
+        }
+
+        foreach (['start_date', 'due_date'] as $field) {
+            if (!in_array($field, $allowed, true) || !array_key_exists($field, $arguments)) {
+                continue;
+            }
+            $value = $arguments[$field];
+            if ($value !== null && (!is_string($value) || !$this->isDate($value))) {
+                return [null, $field . ' must be a real date in YYYY-MM-DD format, or null'];
+            }
+            if ($name === 'create_task' || $name === 'create_collaboration') {
+                if ($value !== null) {
+                    $out[$field] = $value;
+                }
+            } else {
+                $out[$field] = $value;
+            }
+        }
+
+        if (in_array('status', $allowed, true) && array_key_exists('status', $arguments)) {
+            $value = $arguments['status'];
+            if (!is_string($value) || !in_array($value, ['open', 'done'], true)) {
+                return [null, 'status must be open or done'];
+            }
+            $out['status'] = $value;
+        }
+        if ($name === 'create_task' && !isset($out['status'])) {
+            $out['status'] = 'open';
+        }
+
+        if ($name === 'create_collaboration') {
+            $skills = $arguments['skills_needed'] ?? null;
+            if (!is_array($skills) || $skills === [] || count($skills) > 10) {
+                return [null, 'skills_needed must be an array of 1 to 10 skill ids'];
+            }
+            $cleanSkills = [];
+            foreach ($skills as $skillId) {
+                if (!is_string($skillId) || !$this->isUuid($skillId)) {
+                    return [null, 'skills_needed entries must be skill UUIDs'];
+                }
+                if (!in_array($skillId, $cleanSkills, true)) {
+                    $cleanSkills[] = $skillId;
+                }
+            }
+            $out['skills_needed'] = $cleanSkills;
+            $required = $arguments['required_member'] ?? null;
+            if (!is_int($required) || $required < 1 || $required > 10) {
+                return [null, 'required_member must be an integer between 1 and 10, counting the owner'];
+            }
+            $out['required_member'] = $required;
+            $type = $arguments['type'] ?? 'coursework';
+            if (!is_string($type) || !in_array($type, ['coursework', 'portfolio', 'product'], true)) {
+                return [null, 'type must be coursework, portfolio, or product'];
+            }
+            $out['type'] = $type;
+        }
+
+        if ($name === 'create_post' && array_key_exists('external_url', $arguments)) {
+            $value = $arguments['external_url'];
+            if ($value !== null) {
+                $scheme = is_string($value)
+                    ? strtolower((string) parse_url(trim($value), PHP_URL_SCHEME))
+                    : '';
+                if (!is_string($value) || mb_strlen(trim($value)) > 255
+                    || filter_var(trim($value), FILTER_VALIDATE_URL) === false
+                    || !in_array($scheme, ['http', 'https'], true)) {
+                    return [null, 'external_url must be an http or https URL of at most 255 characters'];
+                }
+                $out['external_url'] = trim($value);
+            }
+        }
+
+        if ($name === 'update_task') {
+            $patchFields = ['title', 'description', 'assignee_id', 'start_date', 'due_date', 'status'];
+            if (array_intersect($patchFields, array_keys($out)) === []) {
+                return [null, 'update_task needs at least one field to change: title, description, assignee_id, start_date, due_date, or status'];
+            }
+        }
+
+        return [$out, null];
+    }
+
+    /**
+     * @param array<string, mixed> $arguments
+     * @return array{0: array<string, mixed>|null, 1: string|null}
+     */
+    private function validateApplicantArgs(string $name, array $arguments): array
+    {
+        $allowed = $name === 'list_applicants'
+            ? ['collaboration_id', 'status', 'page', 'limit']
+            : ['collaboration_id', 'application_id'];
+        foreach (array_keys($arguments) as $key) {
+            if (!in_array($key, $allowed, true)) {
+                return [null, 'Unknown argument for ' . $name];
+            }
+        }
+        $collabId = $arguments['collaboration_id'] ?? null;
+        if (!is_string($collabId) || !$this->isUuid($collabId)) {
+            return [null, 'collaboration_id must be a collaboration UUID'];
+        }
+        $out = ['collaboration_id' => $collabId];
+        if ($name === 'get_applicant') {
+            $applicationId = $arguments['application_id'] ?? null;
+            if (!is_string($applicationId) || !$this->isUuid($applicationId)) {
+                return [null, 'application_id must be an application UUID'];
+            }
+            $out['application_id'] = $applicationId;
+            return [$out, null];
+        }
+        $status = $arguments['status'] ?? 'all';
+        if (!is_string($status) || !in_array($status, ['pending', 'accepted', 'declined', 'withdrawn', 'all'], true)) {
+            return [null, 'status must be pending, accepted, declined, withdrawn, or all'];
+        }
+        $out['status'] = $status;
+        $page = $arguments['page'] ?? 1;
+        if (!is_int($page) || $page < 1 || $page > 1000) {
+            return [null, 'page must be an integer between 1 and 1000'];
+        }
+        $limit = $arguments['limit'] ?? 20;
+        if (!is_int($limit) || $limit < 1 || $limit > 50) {
+            return [null, 'limit must be an integer between 1 and 50'];
+        }
+        $out['page'] = $page;
+        $out['limit'] = $limit;
+        return [$out, null];
     }
 
     /**
@@ -1361,7 +2025,7 @@ final class McpServer
             }
             $headers['WWW-Authenticate'] = 'Bearer resource_metadata="'
                 . $issuer . '/.well-known/oauth-protected-resource/mcp", '
-                . 'scope="profile:read collab:read tasks:read offline_access"';
+                . 'scope="' . self::ADVERTISED_SCOPES . '"';
         }
         return [
             'httpStatus' => $httpStatus,

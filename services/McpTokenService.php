@@ -19,7 +19,11 @@ require_once BASE_PATH . '/config/database.php';
 final class McpTokenService
 {
     public const PREFIX = 'uf_mcp_';
-    public const ALLOWED_SCOPES = ['profile:read', 'collab:read', 'tasks:read'];
+    public const ALLOWED_SCOPES = [
+        'profile:read', 'collab:read', 'tasks:read',
+        'tasks:write', 'collab:write', 'posts:write',
+        'applications:write', 'applicants:read',
+    ];
     public const MAX_DAYS = 90;
 
     /**
