@@ -139,8 +139,8 @@ $unknownTool = $server->handle(
     request('tools/call', ['name' => 'get_my_profile', 'arguments' => []]),
     headers('tools/call', 'get_my_profile')
 );
-check('tool data privat belum dibuka di Fase 0', $unknownTool['httpStatus'] === 400
-    && ($unknownTool['body']['error']['data']['code'] ?? '') === 'unknown_tool');
+check('tool data privat ditolak tanpa scope profile:read', $unknownTool['httpStatus'] === 403
+    && ($unknownTool['body']['error']['data']['code'] ?? '') === 'insufficient_scope');
 
 $invalid = $server->handle(['jsonrpc' => '1.0', 'id' => 9, 'method' => 'tools/list'], headers('tools/list'));
 check('JSON-RPC tidak valid memberi -32600', $invalid['httpStatus'] === 400

@@ -4,10 +4,14 @@ declare(strict_types=1);
 
 require_once BASE_PATH . '/config/mcp.php';
 require_once BASE_PATH . '/mcp/McpServer.php';
+require_once BASE_PATH . '/services/McpTokenService.php';
+require_once BASE_PATH . '/services/ProfileService.php';
+require_once BASE_PATH . '/services/McpAuditService.php';
 
 /**
  * Adapter HTTP tipis untuk McpServer.
- * Logika protokol ada di mcp/McpServer.php agar bisa diuji tanpa server.
+ * Logika protokol ada di mcp/McpServer.php. Dependency PAT, profile,
+ * dan audit disuntikkan dari service layer di sini.
  */
 final class McpController
 {
@@ -15,7 +19,13 @@ final class McpController
     public static function handle(array $params): void
     {
         $body = is_array($GLOBALS['body'] ?? null) ? $GLOBALS['body'] : [];
-        $server = new McpServer(mcpConfig());
+        $server = new McpServer(mcpConfig(), [
+            'authenticatePat' => static fn (string $raw): ?array => McpTokenService::authenticate($raw),
+            'getMyProfile' => static fn (string $userId): ?array => ProfileService::getMyProfile($userId),
+            'audit' => static function (array $entry): void {
+                McpAuditService::log($entry);
+            },
+        ]);
         $response = $server->handle($body, self::headers());
 
         http_response_code($response['httpStatus']);
@@ -40,6 +50,9 @@ final class McpController
         if (isset($_SERVER['CONTENT_TYPE']) && is_string($_SERVER['CONTENT_TYPE'])) {
             $headers['content-type'] = $_SERVER['CONTENT_TYPE'];
         }
+        // IP langsung untuk audit hash. Header ini dibuat server sendiri,
+        // bukan dipercaya dari client.
+        $headers['x-client-ip'] = (string) ($_SERVER['REMOTE_ADDR'] ?? '');
         return $headers;
     }
 }

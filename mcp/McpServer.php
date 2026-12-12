@@ -4,16 +4,22 @@ declare(strict_types=1);
 
 /**
  * mcp/McpServer.php
- * Handler MCP stateless Fase 0 (dev lokal).
+ * Handler MCP stateless Fase 0 + Fase 1 slice pertama (dev lokal).
  *
- * Seam publiknya handle(): terima JSON-RPC yang sudah terdecode, header HTTP
- * yang sudah dinormalisasi ke huruf kecil, dan config. Hasilnya status HTTP,
- * header respons, dan body JSON-RPC. Handler ini tidak membaca $_SERVER,
- * tidak menyentuh database, dan tidak memanggil exit(), jadi bisa diuji
- * langsung tanpa server HTTP.
+ * Seam publiknya handle(): terima JSON-RPC yang sudah terdecode, header
+ * HTTP huruf kecil, config, dan dependency callable dari controller.
+ * Handler tidak membaca $_SERVER dan tidak memanggil exit().
  *
- * Auth Fase 0 hanya token dev sementara dari env: backend menyimpan hash
- * SHA-256, expiry, dan scope. OAuth/PAT database adalah Fase 1.
+ * Auth:
+ * - PAT database berawalan uf_mcp_ divalidasi service layer. Scope
+ *   menentukan tool yang terlihat dan boleh dipanggil.
+ * - Token dev env Fase 0 tetap ada khusus non-production untuk tool
+ *   diagnostik. Token dev tidak punya user, jadi tidak bisa membaca
+ *   profile walaupun scope-nya diubah manual.
+ * - JWT login web ditolak: bukan PAT dan hash-nya tidak cocok token dev.
+ *
+ * Setiap tools/call diaudit lewat dependency audit, sukses maupun gagal,
+ * tanpa payload.
  */
 final class McpServer
 {
@@ -22,10 +28,20 @@ final class McpServer
     /** @var array<string, mixed> */
     private array $config;
 
-    /** @param array<string, mixed> $config */
-    public function __construct(array $config)
+    /** @var array<string, callable> */
+    private array $deps;
+
+    /** @var array<string, mixed>|null Context auth request berjalan. */
+    private ?array $auth = null;
+
+    /**
+     * @param array<string, mixed> $config
+     * @param array<string, callable> $deps authenticatePat, getMyProfile, audit
+     */
+    public function __construct(array $config, array $deps = [])
     {
         $this->config = $config;
+        $this->deps = $deps;
     }
 
     /**
@@ -35,6 +51,7 @@ final class McpServer
      */
     public function handle(array $request, array $headers): array
     {
+        $this->auth = null;
         $rawId = $request['id'] ?? null;
         $id = (is_int($rawId) || is_string($rawId)) ? $rawId : null;
 
@@ -49,17 +66,14 @@ final class McpServer
         if (empty($this->config['enabled'])) {
             return $this->error($id, 503, -32000, 'MCP is disabled', 'mcp_disabled');
         }
-        if (strtolower((string)($this->config['app_env'] ?? 'production')) === 'production') {
-            return $this->error($id, 503, -32000, 'MCP dev auth is forbidden in production', 'mcp_dev_auth_forbidden');
-        }
 
-        $contentType = strtolower(trim(explode(';', (string)($headers['content-type'] ?? ''))[0]));
+        $contentType = strtolower(trim(explode(';', (string) ($headers['content-type'] ?? ''))[0]));
         if ($contentType !== 'application/json') {
             return $this->error($id, 415, -32600, 'Content-Type must be application/json', 'unsupported_media_type');
         }
-        $origin = trim((string)($headers['origin'] ?? ''));
-        if ($origin !== '') {
-            $originHost = strtolower((string)parse_url($origin, PHP_URL_HOST));
+        $origin = trim((string) ($headers['origin'] ?? ''));
+        if ($origin !== '' && $this->isDevEnv()) {
+            $originHost = strtolower((string) parse_url($origin, PHP_URL_HOST));
             if (!in_array($originHost, ['127.0.0.1', 'localhost', '::1'], true)) {
                 return $this->error($id, 403, -32001, 'Origin is not allowed for dev MCP', 'origin_forbidden');
             }
@@ -77,6 +91,9 @@ final class McpServer
 
         $authError = $this->authorize($headers);
         if ($authError !== null) {
+            if ($method === 'tools/call') {
+                $this->audit($params, $headers, 'failure', $authError[1]);
+            }
             return $this->error($id, $authError[0], -32001, $authError[2], $authError[1]);
         }
 
@@ -86,6 +103,11 @@ final class McpServer
             'tools/call' => $this->callTool($id, $params, $headers),
             default => $this->error($id, 400, -32601, 'Method not found', 'method_not_found'),
         };
+    }
+
+    private function isDevEnv(): bool
+    {
+        return strtolower((string) ($this->config['app_env'] ?? 'production')) !== 'production';
     }
 
     /** @param array<string, mixed> $params @param array<string, string> $headers @return array{0: string, 1: string}|null */
@@ -113,35 +135,93 @@ final class McpServer
         return null;
     }
 
-    /** @param array<string, string> $headers @return array{0: int, 1: string, 2: string}|null */
+    /**
+     * @param array<string, string> $headers
+     * @return array{0: int, 1: string, 2: string}|null
+     */
     private function authorize(array $headers): ?array
     {
-        $expectedHash = strtolower(trim((string)($this->config['dev_token_hash'] ?? '')));
-        if ($expectedHash === '') {
-            return [503, 'mcp_auth_not_configured', 'MCP dev auth is not configured'];
-        }
-
-        $authorization = trim((string)($headers['authorization'] ?? ''));
+        $authorization = trim((string) ($headers['authorization'] ?? ''));
         if (!str_starts_with(strtolower($authorization), 'bearer ')) {
-            return [401, 'unauthorized', 'Missing MCP bearer token'];
+            return [401, 'unauthorized', 'Missing MCP bearer credential'];
         }
-
         $presented = trim(substr($authorization, 7));
-        if ($presented === '' || !hash_equals($expectedHash, hash('sha256', $presented))) {
-            return [401, 'unauthorized', 'Invalid MCP bearer token'];
+        if ($presented === '') {
+            return [401, 'unauthorized', 'Missing MCP bearer credential'];
         }
 
-        $expiresAt = (int)($this->config['dev_token_expires_at'] ?? 0);
+        if (str_starts_with($presented, 'uf_mcp_')) {
+            return $this->authorizePat($presented);
+        }
+
+        return $this->authorizeDevToken($presented);
+    }
+
+    /** @return array{0: int, 1: string, 2: string}|null */
+    private function authorizePat(string $presented): ?array
+    {
+        if (empty($this->config['pat_enabled'])) {
+            return [503, 'mcp_pat_disabled', 'MCP personal access tokens are disabled'];
+        }
+        $authenticate = $this->deps['authenticatePat'] ?? null;
+        if (!is_callable($authenticate)) {
+            return [503, 'mcp_auth_not_configured', 'MCP token auth is not configured'];
+        }
+        try {
+            $context = $authenticate($presented);
+        } catch (Throwable $e) {
+            error_log('[MCP AUTH] ' . $e->getMessage());
+            return [503, 'mcp_auth_unavailable', 'MCP token auth is unavailable'];
+        }
+        if (!is_array($context) || empty($context['user_id'])) {
+            return [401, 'unauthorized', 'Invalid, expired, or revoked MCP token'];
+        }
+        $this->auth = [
+            'kind' => 'pat',
+            'user_id' => (string) $context['user_id'],
+            'token_id' => isset($context['token_id']) ? (string) $context['token_id'] : null,
+            'client_name' => isset($context['client_name']) ? (string) $context['client_name'] : null,
+            'scopes' => is_array($context['scopes'] ?? null) ? array_values($context['scopes']) : [],
+        ];
+        return null;
+    }
+
+    /** @return array{0: int, 1: string, 2: string}|null */
+    private function authorizeDevToken(string $presented): ?array
+    {
+        if (!$this->isDevEnv()) {
+            return [503, 'mcp_dev_auth_forbidden', 'MCP dev auth is forbidden in production'];
+        }
+        $expectedHash = strtolower(trim((string) ($this->config['dev_token_hash'] ?? '')));
+        if ($expectedHash === '') {
+            return [401, 'unauthorized', 'Invalid MCP bearer credential'];
+        }
+        if (!hash_equals($expectedHash, hash('sha256', $presented))) {
+            return [401, 'unauthorized', 'Invalid MCP bearer credential'];
+        }
+        $expiresAt = (int) ($this->config['dev_token_expires_at'] ?? 0);
         if ($expiresAt <= 0 || $expiresAt < time()) {
             return [401, 'token_expired', 'MCP dev token has expired'];
         }
-
         $scopes = $this->config['dev_scopes'] ?? [];
         if (!is_array($scopes) || !in_array('mcp:dev', $scopes, true)) {
             return [403, 'insufficient_scope', 'MCP dev scope is required'];
         }
-
+        $this->auth = [
+            'kind' => 'dev',
+            'user_id' => null,
+            'token_id' => null,
+            'client_name' => 'dev-token',
+            'scopes' => array_values($scopes),
+        ];
         return null;
+    }
+
+    /** @return array<int, string> */
+    private function scopes(): array
+    {
+        $scopes = $this->auth['scopes'] ?? [];
+        return is_array($scopes) ? $scopes : [];
     }
 
     /** @return array<string, mixed> */
@@ -155,9 +235,9 @@ final class McpServer
             'serverInfo' => [
                 'name' => 'underflow-mcp',
                 'title' => 'Underflow MCP',
-                'version' => '0.1.0-dev',
+                'version' => '0.2.0-dev',
             ],
-            'instructions' => 'Fase 0 dev spike. Only safe diagnostic tools are available. Private Underflow data tools require Fase 1 OAuth and scopes.',
+            'instructions' => 'Underflow MCP dev. Diagnostic tools need no data scope. get_my_profile needs a personal access token with profile:read scope and returns safe profile fields only.',
             'ttlMs' => 30000,
             'cacheScope' => 'private',
         ];
@@ -183,11 +263,11 @@ final class McpServer
             'openWorldHint' => false,
         ];
 
-        return [
+        $tools = [
             [
                 'name' => 'underflow_ping',
                 'title' => 'Ping Underflow MCP',
-                'description' => 'Diagnostic Fase 0 tool. Echoes a short message and reports the MCP protocol version. It does not read Underflow data.',
+                'description' => 'Diagnostic tool. Echoes a short message and reports the MCP protocol version. It does not read Underflow data.',
                 'inputSchema' => [
                     'type' => 'object',
                     'properties' => [
@@ -210,7 +290,7 @@ final class McpServer
             [
                 'name' => 'underflow_server_info',
                 'title' => 'Underflow MCP server info',
-                'description' => 'Diagnostic Fase 0 tool. Reports server name, phase, enabled write/sensitive flags, and resource URL without private data.',
+                'description' => 'Diagnostic tool. Reports server name, phase, enabled write/sensitive flags, and resource URL without private data.',
                 'inputSchema' => [
                     'type' => 'object',
                     'properties' => new stdClass(),
@@ -233,6 +313,59 @@ final class McpServer
                 'annotations' => $annotations,
             ],
         ];
+
+        if (in_array('profile:read', $this->scopes(), true)) {
+            $tools[] = [
+                'name' => 'get_my_profile',
+                'title' => 'Get my Underflow profile',
+                'description' => 'Returns the token owner safe profile: username, full name, bio, profile detail, photo URL, skills, and public social links. It does not return email, role, or internal account fields. Takes no arguments.',
+                'inputSchema' => [
+                    'type' => 'object',
+                    'properties' => new stdClass(),
+                    'additionalProperties' => false,
+                ],
+                'outputSchema' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'id' => ['type' => 'string'],
+                        'username' => ['type' => 'string'],
+                        'full_name' => ['type' => 'string'],
+                        'bio' => ['type' => 'string'],
+                        'profile_detail' => ['type' => 'string'],
+                        'photo_url' => ['type' => 'string'],
+                        'skills' => [
+                            'type' => 'array',
+                            'items' => [
+                                'type' => 'object',
+                                'properties' => [
+                                    'id' => ['type' => 'string'],
+                                    'name' => ['type' => 'string'],
+                                ],
+                                'required' => ['id', 'name'],
+                                'additionalProperties' => false,
+                            ],
+                        ],
+                        'social_links' => [
+                            'type' => 'array',
+                            'items' => [
+                                'type' => 'object',
+                                'properties' => [
+                                    'platform' => ['type' => 'string'],
+                                    'url' => ['type' => 'string'],
+                                ],
+                                'required' => ['platform', 'url'],
+                                'additionalProperties' => false,
+                            ],
+                        ],
+                    ],
+                    'required' => ['id', 'username', 'full_name', 'bio', 'profile_detail', 'photo_url', 'skills', 'social_links'],
+                    'additionalProperties' => false,
+                ],
+                'annotations' => $annotations,
+            ];
+        }
+
+        return $tools;
     }
 
     /**
@@ -244,41 +377,140 @@ final class McpServer
     {
         $name = $params['name'] ?? null;
         if (!is_string($name) || $name === '') {
+            $this->audit($params, $headers, 'failure', 'invalid_params');
             return $this->error($id, 400, -32602, 'Tool name is required', 'invalid_params');
         }
         if (($headers['mcp-name'] ?? null) !== $name) {
+            $this->audit($params, $headers, 'failure', 'header_mismatch');
             return $this->error($id, 400, -32602, 'Mcp-Name header does not match tool name', 'header_mismatch');
         }
 
-        $arguments = is_array($params['arguments'] ?? null) ? $params['arguments'] : [];
+        $arguments = $params['arguments'] ?? [];
+        if ($arguments instanceof stdClass) {
+            $arguments = get_object_vars($arguments);
+        }
+        if (!is_array($arguments)) {
+            $this->audit($params, $headers, 'failure', 'invalid_params');
+            return $this->error($id, 400, -32602, 'arguments must be an object', 'invalid_params');
+        }
 
         if ($name === 'underflow_ping') {
             $message = $arguments['message'] ?? 'pong';
             if (!is_string($message)) {
+                $this->audit($params, $headers, 'failure', 'invalid_params');
                 return $this->error($id, 400, -32602, 'message must be a string', 'invalid_params');
             }
             $structured = [
                 'message' => mb_substr(trim($message), 0, 200),
                 'protocolVersion' => self::PROTOCOL_VERSION,
-                'phase' => 'fase-0-dev',
+                'phase' => 'fase-1-dev',
             ];
+            $this->audit($params, $headers, 'success', null);
             return $this->toolResult($id, $structured);
         }
 
         if ($name === 'underflow_server_info') {
             $structured = [
                 'name' => 'underflow-mcp',
-                'version' => '0.1.0-dev',
+                'version' => '0.2.0-dev',
                 'protocolVersion' => self::PROTOCOL_VERSION,
-                'phase' => 'fase-0-dev',
+                'phase' => 'fase-1-dev',
                 'writeEnabled' => !empty($this->config['write_enabled']),
                 'sensitiveToolsEnabled' => !empty($this->config['sensitive_tools_enabled']),
-                'resourceUrl' => (string)($this->config['resource_url'] ?? ''),
+                'resourceUrl' => (string) ($this->config['resource_url'] ?? ''),
             ];
+            $this->audit($params, $headers, 'success', null);
             return $this->toolResult($id, $structured);
         }
 
+        if ($name === 'get_my_profile') {
+            return $this->callGetMyProfile($id, $params, $headers, $arguments);
+        }
+
+        $this->audit($params, $headers, 'failure', 'unknown_tool');
         return $this->error($id, 400, -32602, 'Unknown tool', 'unknown_tool');
+    }
+
+    /**
+     * @param array<string, mixed> $params
+     * @param array<string, string> $headers
+     * @param array<string, mixed> $arguments
+     * @return array{httpStatus: int, headers: array<string, string>, body: array<string, mixed>}
+     */
+    private function callGetMyProfile(int|string $id, array $params, array $headers, array $arguments): array
+    {
+        if ($arguments !== []) {
+            $this->audit($params, $headers, 'failure', 'invalid_params');
+            return $this->error($id, 400, -32602, 'get_my_profile takes no arguments', 'invalid_params');
+        }
+        if (!in_array('profile:read', $this->scopes(), true)) {
+            $this->audit($params, $headers, 'failure', 'insufficient_scope');
+            return $this->error($id, 403, -32001, 'profile:read scope is required', 'insufficient_scope');
+        }
+        $userId = $this->auth['user_id'] ?? null;
+        if (!is_string($userId) || $userId === '') {
+            $this->audit($params, $headers, 'failure', 'profile_unavailable');
+            return $this->error($id, 403, -32001, 'A personal access token is required for profile data', 'profile_unavailable');
+        }
+        $getMyProfile = $this->deps['getMyProfile'] ?? null;
+        if (!is_callable($getMyProfile)) {
+            $this->audit($params, $headers, 'failure', 'profile_unavailable');
+            return $this->error($id, 503, -32000, 'Profile service is unavailable', 'profile_unavailable');
+        }
+        try {
+            $profile = $getMyProfile($userId);
+        } catch (Throwable $e) {
+            error_log('[MCP PROFILE] ' . $e->getMessage());
+            $this->audit($params, $headers, 'failure', 'profile_unavailable');
+            return $this->error($id, 503, -32000, 'Profile service is unavailable', 'profile_unavailable');
+        }
+        if (!is_array($profile)) {
+            $this->audit($params, $headers, 'failure', 'profile_not_found');
+            return $this->error($id, 404, -32000, 'Profile not found', 'profile_not_found');
+        }
+        $this->audit($params, $headers, 'success', null, 'profile', $userId);
+        return $this->toolResult($id, $profile);
+    }
+
+    /**
+     * @param array<string, mixed> $params
+     * @param array<string, string> $headers
+     */
+    private function audit(
+        array $params,
+        array $headers,
+        string $status,
+        ?string $errorCode,
+        ?string $objectType = null,
+        ?string $objectId = null
+    ): void {
+        $audit = $this->deps['audit'] ?? null;
+        if (!is_callable($audit)) {
+            return;
+        }
+        $meta = is_array($params['_meta'] ?? null) ? $params['_meta'] : [];
+        $clientInfo = is_array($meta['io.modelcontextprotocol/clientInfo'] ?? null)
+            ? $meta['io.modelcontextprotocol/clientInfo']
+            : [];
+        try {
+            $audit([
+                'user_id' => $this->auth['user_id'] ?? null,
+                'token_id' => $this->auth['token_id'] ?? null,
+                'client_name' => is_string($clientInfo['name'] ?? null)
+                    ? $clientInfo['name']
+                    : ($this->auth['client_name'] ?? null),
+                'tool_name' => is_string($params['name'] ?? null) ? $params['name'] : 'unknown',
+                'scopes' => $this->scopes(),
+                'status' => $status,
+                'error_code' => $errorCode,
+                'object_type' => $objectType,
+                'object_id' => $objectId,
+                'ip' => (string) ($headers['x-client-ip'] ?? ''),
+                'user_agent' => (string) ($headers['user-agent'] ?? ''),
+            ]);
+        } catch (Throwable $e) {
+            error_log('[MCP AUDIT] ' . $e->getMessage());
+        }
     }
 
     /** @param array<string, mixed> $structured @return array{httpStatus: int, headers: array<string, string>, body: array<string, mixed>} */

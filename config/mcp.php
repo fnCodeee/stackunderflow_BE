@@ -4,11 +4,11 @@ declare(strict_types=1);
 
 /**
  * config/mcp.php
- * Config MCP Fase 0 dari environment.
+ * Config MCP dari environment.
  *
- * Default aman: MCP mati. Token dev hanya disimpan sebagai hash SHA-256,
- * wajib punya expiry, dan scope minimum mcp:dev. OAuth Fase 1 mengganti
- * mekanisme token dev ini.
+ * Default aman: MCP mati dan PAT mati. Token dev env Fase 0 hanya untuk
+ * diagnostik non-production. PAT database Fase 1 dinyalakan terpisah
+ * lewat MCP_PAT_ENABLED. OAuth publik adalah fase berikutnya.
  */
 
 /** @return array<string, mixed> */
@@ -29,6 +29,7 @@ function mcpConfig(): array
 
     return [
         'enabled' => $bool('MCP_ENABLED'),
+        'pat_enabled' => $bool('MCP_PAT_ENABLED'),
         'write_enabled' => $bool('MCP_WRITE_ENABLED'),
         'sensitive_tools_enabled' => $bool('MCP_SENSITIVE_TOOLS_ENABLED'),
         'dev_token_hash' => (string)($_ENV['MCP_DEV_TOKEN_HASH'] ?? getenv('MCP_DEV_TOKEN_HASH') ?: ''),
