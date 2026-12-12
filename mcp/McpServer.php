@@ -2,6 +2,8 @@
 
 declare(strict_types=1);
 
+require_once __DIR__ . '/../utils/CorsPolicy.php';
+
 /**
  * mcp/McpServer.php
  * Handler MCP stateless Fase 0 + Fase 1 slice pertama (dev lokal).
@@ -158,6 +160,7 @@ final class McpServer
      * Apakah Origin browser ini boleh memanggil endpoint MCP.
      *
      * - Loopback (localhost, 127.0.0.1, ::1) selalu boleh: dev lokal.
+     * - Di dev, origin IPv4 private LAN dan tunnel MCP dev juga boleh.
      * - Origin yang disebut eksplisit di config allowed_origins
      *   (env MCP_ALLOWED_ORIGINS) boleh.
      * - https://claude.ai boleh hanya bila issuer atau resource MCP
@@ -177,6 +180,14 @@ final class McpServer
         }
         $host = strtolower((string) parse_url($normalized, PHP_URL_HOST));
         if (self::isLoopbackHost($host)) {
+            return true;
+        }
+        // Dev di WiFi mana pun: origin IPv4 private LAN dan domain
+        // tunnel MCP dev boleh, supaya ganti IP tidak kena 403 lagi.
+        // Production tidak: hanya loopback/allowlist/claude publik.
+        $isDev = strtolower((string) ($config['app_env'] ?? 'production')) !== 'production';
+        if ($isDev && (CorsPolicy::isPrivateLanHost($host)
+            || $normalized === 'https://mcp-underflow.lorem.web.id')) {
             return true;
         }
         $allowed = $config['allowed_origins'] ?? [];
