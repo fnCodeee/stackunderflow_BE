@@ -80,9 +80,22 @@ $allScopes = 'profile:read collab:read tasks:read tasks:write collab:write posts
 
 try {
     $migrationSql = (string) file_get_contents(BASE_PATH . '/database/migrations/20261212_mcp_oauth.sql');
-    check('migration OAuth tanpa USE', !preg_match('/^\s*USE\s+/mi', $migrationSql));
+    $stateMigrationSql = (string) file_get_contents(
+        BASE_PATH . '/database/migrations/20261212_mcp_oauth_state_text.sql'
+    );
+    check('migration OAuth tanpa USE', !preg_match('/^\s*USE\s+/mi', $migrationSql)
+        && !preg_match('/^\s*USE\s+/mi', $stateMigrationSql));
     $pdo->exec($migrationSql);
     $pdo->exec($migrationSql);
+    $pdo->exec($stateMigrationSql);
+    $pdo->exec($stateMigrationSql);
+    $stateColumnType = $pdo->query(
+        "SELECT COLUMN_TYPE FROM information_schema.COLUMNS
+         WHERE TABLE_SCHEMA = DATABASE()
+           AND TABLE_NAME = 'mcp_oauth_authorization_requests'
+           AND COLUMN_NAME = 'state'"
+    )->fetchColumn();
+    check('kolom state OAuth TEXT untuk state panjang Gemini', $stateColumnType === 'text');
     $tables = $pdo->query("SHOW TABLES LIKE 'mcp_oauth_%'")->fetchAll(PDO::FETCH_COLUMN);
     check('migration idempotent, tabel OAuth ada', count($tables) >= 5, implode(',', $tables));
     $auditCols = $pdo->query(
@@ -222,6 +235,24 @@ try {
     $again = $oauth->approve($requestId, $userId, null);
     check('approve kedua kali ditolak', $again['status'] === 409);
     $code = (string) $codeQuery['code'];
+
+    // Gemini mengirim state jauh lebih panjang dari Claude (>1024 byte).
+    // State opaque harus diterima sampai batas aman dan dikembalikan persis.
+    $longState = substr(str_repeat('Ab3-_.~', 1200), 0, 8192);
+    [, $longChallenge] = pkcePair();
+    [$longAuth, , $longApprove, $longCodeQuery] = $flowCode(array_merge($baseParams, [
+        'state' => $longState,
+        'code_challenge' => $longChallenge,
+    ]));
+    check('authorize state panjang 8192 byte diterima', $longAuth['status'] === 302);
+    check('approve mengembalikan state panjang persis', $longApprove['status'] === 200
+        && ($longCodeQuery['state'] ?? '') === $longState);
+    $res = $oauth->authorize(array_merge($baseParams, [
+        'state' => str_repeat('a', 8193),
+    ]));
+    check('state lebih dari 8192 byte ditolak', $res['status'] === 400
+        && ($res['body']['error'] ?? '') === 'invalid_request'
+        && ($res['body']['error_description'] ?? '') === 'state is too long');
 
     $codeRow = $pdo->prepare('SELECT code_hash FROM mcp_oauth_codes WHERE code_hash = ?');
     $codeRow->execute([hash('sha256', $code)]);

@@ -67,6 +67,9 @@ final class McpOAuthService
     private const CIMD_CACHE_TTL = 3600;
     private const CIMD_STALE_TTL = 86400;
     private const CIMD_MAX_BYTES = 16384;
+    // Gemini memakai state opaque jauh lebih panjang dari Claude.
+    // Batas byte tetap ada untuk mencegah penyalahgunaan penyimpanan.
+    private const STATE_MAX_BYTES = 8192;
     private const TOKEN_AUTH_METHODS = ['none', 'client_secret_post', 'client_secret_basic'];
 
     /** @var array<string, mixed> */
@@ -237,7 +240,7 @@ final class McpOAuthService
         if ($redirectUri === '' || strlen($redirectUri) > 2048) {
             return $this->error(400, 'invalid_redirect_uri', 'redirect_uri is required');
         }
-        if ($state !== null && strlen($state) > 1024) {
+        if ($state !== null && strlen($state) > self::STATE_MAX_BYTES) {
             return $this->error(400, 'invalid_request', 'state is too long');
         }
 

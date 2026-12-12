@@ -57,7 +57,7 @@ CREATE TABLE IF NOT EXISTS `mcp_oauth_authorization_requests` (
   `client_pk` varchar(36) COLLATE utf8mb4_unicode_ci NOT NULL,
   `redirect_uri` varchar(2048) COLLATE utf8mb4_unicode_ci NOT NULL,
   `scopes` text COLLATE utf8mb4_unicode_ci NOT NULL,
-  `state` varchar(1024) COLLATE utf8mb4_unicode_ci DEFAULT NULL,
+  `state` text COLLATE utf8mb4_unicode_ci DEFAULT NULL,
   `code_challenge` varchar(128) COLLATE utf8mb4_unicode_ci NOT NULL,
   `resource` varchar(512) COLLATE utf8mb4_unicode_ci NOT NULL,
   `status` varchar(16) COLLATE utf8mb4_unicode_ci NOT NULL DEFAULT 'pending',
