@@ -241,6 +241,35 @@ try {
     }
     check('annotations write tool benar', $annOk);
 
+    // Claude.ai menolak reload seluruh daftar tool bila skema input memakai
+    // union type array; output write juga tidak memakai additionalProperties
+    // true. Nullable tetap diterima server saat tools/call.
+    $schemaOk = true;
+    $walkSchema = static function (mixed $node, ?string $key = null, ?string $parentKey = null) use (&$walkSchema, &$schemaOk): void {
+        if ($key === 'type' && $parentKey !== 'properties' && is_array($node)) {
+            $schemaOk = false;
+            return;
+        }
+        if (!is_array($node)) {
+            return;
+        }
+        if (($node['additionalProperties'] ?? null) === true) {
+            $schemaOk = false;
+        }
+        foreach ($node as $childKey => $value) {
+            $walkSchema($value, is_string($childKey) ? $childKey : null, $key);
+        }
+    };
+    foreach ($tools as $tool) {
+        if (in_array($tool['name'] ?? '', [...$writeTools, 'list_applicants', 'get_applicant'], true)) {
+            $walkSchema($tool['inputSchema'] ?? []);
+            if (in_array($tool['name'] ?? '', $writeTools, true)) {
+                $walkSchema($tool['outputSchema'] ?? []);
+            }
+        }
+    }
+    check('skema write/applicants kompatibel Claude', $schemaOk);
+
     $listOld = $srv->handle(mcpRequest('tools/list'), mcpHeaders('tools/list', null, $oldRaw));
     $oldNames = array_column($listOld['body']['result']['tools'] ?? [], 'name');
     check('token lama tidak melihat tool baru', array_intersect(

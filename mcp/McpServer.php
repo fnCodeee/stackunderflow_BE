@@ -918,7 +918,6 @@ final class McpServer
                 'idempotent_replay' => ['type' => 'boolean'],
             ],
             'required' => ['status'],
-            'additionalProperties' => true,
         ];
         $tools = [];
 
@@ -955,10 +954,10 @@ final class McpServer
                     'properties' => [
                         'task_id' => ['type' => 'string', 'format' => 'uuid'],
                         'title' => ['type' => 'string', 'minLength' => 1, 'maxLength' => 200],
-                        'description' => ['type' => ['string', 'null'], 'maxLength' => 4000],
-                        'assignee_id' => ['type' => ['string', 'null'], 'format' => 'uuid', 'description' => 'Null unassigns the task.'],
-                        'start_date' => ['type' => ['string', 'null'], 'format' => 'date'],
-                        'due_date' => ['type' => ['string', 'null'], 'format' => 'date', 'description' => 'Null clears the due date and the start date.'],
+                        'description' => ['type' => 'string', 'maxLength' => 4000, 'description' => 'Replacement task notes. Send null to clear them.'],
+                        'assignee_id' => ['type' => 'string', 'format' => 'uuid', 'description' => 'New assignee id. Send null to unassign the task.'],
+                        'start_date' => ['type' => 'string', 'format' => 'date', 'description' => 'YYYY-MM-DD. Send null to clear it.'],
+                        'due_date' => ['type' => 'string', 'format' => 'date', 'description' => 'YYYY-MM-DD. Send null to clear the due date and the start date.'],
                         'status' => ['type' => 'string', 'enum' => ['open', 'done']],
                         'idempotency_key' => $idempotencyKey,
                         'confirm' => $confirm,
@@ -1092,8 +1091,30 @@ final class McpServer
                         'display_name' => ['type' => 'string'],
                         'bio' => ['type' => 'string'],
                         'photo_url' => ['type' => 'string'],
-                        'skills' => ['type' => 'array', 'items' => ['type' => 'object']],
-                        'social_links' => ['type' => 'array', 'items' => ['type' => 'object']],
+                        'skills' => [
+                            'type' => 'array',
+                            'items' => [
+                                'type' => 'object',
+                                'properties' => [
+                                    'id' => ['type' => 'string'],
+                                    'name' => ['type' => 'string'],
+                                ],
+                                'required' => ['id', 'name'],
+                                'additionalProperties' => false,
+                            ],
+                        ],
+                        'social_links' => [
+                            'type' => 'array',
+                            'items' => [
+                                'type' => 'object',
+                                'properties' => [
+                                    'platform' => ['type' => 'string'],
+                                    'url' => ['type' => 'string'],
+                                ],
+                                'required' => ['platform', 'url'],
+                                'additionalProperties' => false,
+                            ],
+                        ],
                     ],
                     'required' => ['id', 'username', 'display_name', 'bio', 'photo_url', 'skills', 'social_links'],
                     'additionalProperties' => false,
