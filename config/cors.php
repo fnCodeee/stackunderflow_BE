@@ -15,10 +15,38 @@
  *  1. Bila header Origin cocok dengan allowlist, balas origin itu
  *     persis (plus Vary: Origin).
  *  2. Request OPTIONS (preflight) dijawab 200 dan berhenti di sini.
+ *
+ * Pengecualian: path MCP, discovery OAuth, dan endpoint protokol
+ * OAuth mengikuti kebijakan origin MCP (mcp/McpServer.php), bukan
+ * allowlist frontend. Loopback selalu boleh, https://claude.ai
+ * boleh saat issuer/resource MCP adalah HTTPS publik (tunnel) atau
+ * disebut di MCP_ALLOWED_ORIGINS, origin lain ditolak. Preflight
+ * origin yang ditolak dijawab 403 tanpa Access-Control-Allow-Origin.
  * ─────────────────────────────────────────────────────────────────────────────
  */
 
 declare(strict_types=1);
+
+// ── Path MCP/discovery/OAuth: kebijakan origin MCP ───────────────────────────
+$mcpCorsBasePath = defined('BASE_PATH') ? BASE_PATH : dirname(__DIR__);
+$mcpCorsPath = (string) (parse_url((string) ($_SERVER['REQUEST_URI'] ?? '/'), PHP_URL_PATH) ?: '/');
+require_once $mcpCorsBasePath . '/mcp/McpServer.php';
+if (McpServer::isMcpCorsPath($mcpCorsPath)) {
+    require_once $mcpCorsBasePath . '/config/mcp.php';
+    $mcpCorsOrigin = trim((string) ($_SERVER['HTTP_ORIGIN'] ?? ''));
+    if (($_SERVER['REQUEST_METHOD'] ?? '') === 'OPTIONS') {
+        $mcpPreflight = McpServer::corsPreflight($mcpCorsPath, $mcpCorsOrigin, mcpConfig());
+        http_response_code($mcpPreflight['httpStatus'] ?? 200);
+        foreach (($mcpPreflight['headers'] ?? []) as $mcpHeaderName => $mcpHeaderValue) {
+            header($mcpHeaderName . ': ' . $mcpHeaderValue);
+        }
+        exit();
+    }
+    foreach (McpServer::corsResponseHeaders($mcpCorsOrigin, mcpConfig()) as $mcpHeaderName => $mcpHeaderValue) {
+        header($mcpHeaderName . ': ' . $mcpHeaderValue);
+    }
+    return;
+}
 
 $defaultOrigins = [
     'http://localhost:3000',

@@ -20,6 +20,15 @@ declare(strict_types=1);
  *   profile walaupun scope-nya diubah manual.
  * - JWT login web ditolak: bukan PAT dan hash-nya tidak cocok token dev.
  *
+ * Origin browser divalidasi setiap request yang membawa header Origin
+ * (guard DNS rebinding): loopback selalu boleh untuk dev lokal,
+ * https://claude.ai hanya boleh saat issuer/resource MCP adalah HTTPS
+ * publik (tunnel/production) atau disebut di MCP_ALLOWED_ORIGINS,
+ * origin lain ditolak 403. Request tanpa Origin adalah client
+ * non-browser dan tetap wajib auth seperti biasa. Kebijakan yang sama
+ * dipakai config/cors.php untuk preflight OPTIONS dan header CORS
+ * endpoint discovery/OAuth, lewat method statis di class ini.
+ *
  * Setiap tools/call diaudit lewat dependency audit, sukses maupun gagal,
  * tanpa payload.
  */
@@ -46,6 +55,9 @@ final class McpServer
     /** @var array<string, mixed>|null Context auth request berjalan. */
     private ?array $auth = null;
 
+    /** Origin browser yang lolos guard request berjalan, untuk header CORS. */
+    private ?string $corsOrigin = null;
+
     /**
      * @param array<string, mixed> $config
      * @param array<string, callable> $deps authenticatePat, authenticateOAuth, getMyProfile,
@@ -66,6 +78,10 @@ final class McpServer
     public function handle(array $request, array $headers): array
     {
         $this->auth = null;
+        $origin = trim((string) ($headers['origin'] ?? ''));
+        $this->corsOrigin = $origin !== '' && self::originAllowed($origin, $this->config)
+            ? $origin
+            : null;
         $rawId = $request['id'] ?? null;
         $id = (is_int($rawId) || is_string($rawId)) ? $rawId : null;
 
@@ -85,12 +101,8 @@ final class McpServer
         if ($contentType !== 'application/json') {
             return $this->error($id, 415, -32600, 'Content-Type must be application/json', 'unsupported_media_type');
         }
-        $origin = trim((string) ($headers['origin'] ?? ''));
-        if ($origin !== '' && $this->isDevEnv()) {
-            $originHost = strtolower((string) parse_url($origin, PHP_URL_HOST));
-            if (!in_array($originHost, ['127.0.0.1', 'localhost', '::1'], true)) {
-                return $this->error($id, 403, -32001, 'Origin is not allowed for dev MCP', 'origin_forbidden');
-            }
+        if ($origin !== '' && $this->corsOrigin === null) {
+            return $this->error($id, 403, -32001, 'Origin is not allowed for MCP', 'origin_forbidden');
         }
 
         $protocolError = $this->validateProtocol($params, $headers);
@@ -122,6 +134,176 @@ final class McpServer
     private function isDevEnv(): bool
     {
         return strtolower((string) ($this->config['app_env'] ?? 'production')) !== 'production';
+    }
+
+    /**
+     * Path yang header CORS-nya mengikuti kebijakan origin MCP, bukan
+     * allowlist frontend: endpoint MCP, discovery OAuth, dan endpoint
+     * protokol OAuth yang mungkin dipanggil client browser.
+     */
+    public static function isMcpCorsPath(string $path): bool
+    {
+        return in_array(rtrim($path, '/') ?: '/', [
+            '/mcp',
+            '/.well-known/oauth-protected-resource',
+            '/.well-known/oauth-protected-resource/mcp',
+            '/.well-known/oauth-authorization-server',
+            '/oauth/register',
+            '/oauth/token',
+            '/oauth/revoke',
+        ], true);
+    }
+
+    /**
+     * Apakah Origin browser ini boleh memanggil endpoint MCP.
+     *
+     * - Loopback (localhost, 127.0.0.1, ::1) selalu boleh: dev lokal.
+     * - Origin yang disebut eksplisit di config allowed_origins
+     *   (env MCP_ALLOWED_ORIGINS) boleh.
+     * - https://claude.ai boleh hanya bila issuer atau resource MCP
+     *   adalah HTTPS publik, tanda server memang dibuka lewat tunnel
+     *   atau production untuk client Claude. Selama issuer/resource
+     *   masih loopback, claude.ai ditolak seperti origin asing lain.
+     * - Selain itu ditolak, termasuk origin tidak valid seperti "null"
+     *   atau yang membawa path.
+     *
+     * @param array<string, mixed> $config
+     */
+    public static function originAllowed(string $origin, array $config): bool
+    {
+        $normalized = self::normalizeOrigin($origin);
+        if ($normalized === null) {
+            return false;
+        }
+        $host = strtolower((string) parse_url($normalized, PHP_URL_HOST));
+        if (self::isLoopbackHost($host)) {
+            return true;
+        }
+        $allowed = $config['allowed_origins'] ?? [];
+        if (is_array($allowed)) {
+            foreach ($allowed as $candidate) {
+                if (is_string($candidate) && self::normalizeOrigin($candidate) === $normalized) {
+                    return true;
+                }
+            }
+        }
+        return $normalized === 'https://claude.ai'
+            && (self::isPublicHttpsUrl((string) ($config['issuer_url'] ?? ''))
+                || self::isPublicHttpsUrl((string) ($config['resource_url'] ?? '')));
+    }
+
+    /**
+     * Header CORS untuk respons aktual (bukan preflight). Kosong bila
+     * origin tidak ada atau tidak boleh, supaya browser tidak bisa
+     * membaca respons untuk origin yang ditolak guard.
+     *
+     * @param array<string, mixed> $config
+     * @return array<string, string>
+     */
+    public static function corsResponseHeaders(string $origin, array $config): array
+    {
+        $origin = trim($origin);
+        if ($origin === '' || !self::originAllowed($origin, $config)) {
+            return [];
+        }
+        return [
+            'Access-Control-Allow-Origin' => $origin,
+            'Vary' => 'Origin',
+            'Access-Control-Expose-Headers' => 'WWW-Authenticate, MCP-Protocol-Version, Mcp-Method, Mcp-Name',
+        ];
+    }
+
+    /**
+     * Jawaban preflight OPTIONS untuk path MCP/discovery/OAuth.
+     * Null berarti path ini bukan urusan CORS MCP (config/cors.php
+     * memakai aturan frontend seperti biasa). Origin yang ditolak
+     * menerima 403 tanpa Access-Control-Allow-Origin.
+     *
+     * @param array<string, mixed> $config
+     * @return array{httpStatus: int, headers: array<string, string>}|null
+     */
+    public static function corsPreflight(string $path, string $origin, array $config): ?array
+    {
+        $path = rtrim($path, '/') ?: '/';
+        if (!self::isMcpCorsPath($path)) {
+            return null;
+        }
+        $methods = str_starts_with($path, '/.well-known/') ? 'GET, OPTIONS' : 'POST, OPTIONS';
+        $headers = [
+            'Vary' => 'Origin, Access-Control-Request-Headers',
+            'Access-Control-Allow-Methods' => $methods,
+            'Access-Control-Allow-Headers' => 'Content-Type, Authorization, MCP-Protocol-Version, Mcp-Method, Mcp-Name',
+            'Access-Control-Expose-Headers' => 'WWW-Authenticate, MCP-Protocol-Version, Mcp-Method, Mcp-Name',
+            'Access-Control-Max-Age' => '86400',
+        ];
+        $origin = trim($origin);
+        if ($origin === '') {
+            return ['httpStatus' => 200, 'headers' => $headers];
+        }
+        if (!self::originAllowed($origin, $config)) {
+            return ['httpStatus' => 403, 'headers' => ['Vary' => 'Origin']];
+        }
+        $headers['Access-Control-Allow-Origin'] = $origin;
+        return ['httpStatus' => 200, 'headers' => $headers];
+    }
+
+    /**
+     * Normalisasi origin menjadi scheme://host[:port] huruf kecil.
+     * Null bila bukan origin valid: scheme selain http/https, tanpa
+     * host, atau membawa userinfo/path/query/fragment.
+     */
+    private static function normalizeOrigin(string $origin): ?string
+    {
+        $origin = rtrim(trim($origin), '/');
+        if ($origin === '') {
+            return null;
+        }
+        $parts = parse_url($origin);
+        if (!is_array($parts)) {
+            return null;
+        }
+        $scheme = strtolower((string) ($parts['scheme'] ?? ''));
+        $host = strtolower(trim((string) ($parts['host'] ?? ''), '[]'));
+        if (!in_array($scheme, ['http', 'https'], true) || $host === ''
+            || isset($parts['user']) || isset($parts['pass'])
+            || isset($parts['query']) || isset($parts['fragment'])
+            || (isset($parts['path']) && $parts['path'] !== '' && $parts['path'] !== '/')) {
+            return null;
+        }
+        $hostPart = str_contains($host, ':') ? '[' . $host . ']' : $host;
+        $port = isset($parts['port']) ? ':' . $parts['port'] : '';
+        return $scheme . '://' . $hostPart . $port;
+    }
+
+    private static function isLoopbackHost(string $host): bool
+    {
+        return in_array(trim(strtolower($host), '[]'), ['127.0.0.1', 'localhost', '::1'], true);
+    }
+
+    /**
+     * URL https publik: mode tunnel/production. Host IP privat atau
+     * reserved (LAN) tidak dihitung publik, sama seperti loopback.
+     */
+    private static function isPublicHttpsUrl(string $url): bool
+    {
+        $parts = parse_url(trim($url));
+        if (!is_array($parts)) {
+            return false;
+        }
+        $host = trim(strtolower((string) ($parts['host'] ?? '')), '[]');
+        if (strtolower((string) ($parts['scheme'] ?? '')) !== 'https'
+            || $host === ''
+            || self::isLoopbackHost($host)) {
+            return false;
+        }
+        if (filter_var($host, FILTER_VALIDATE_IP) !== false) {
+            return filter_var(
+                $host,
+                FILTER_VALIDATE_IP,
+                FILTER_FLAG_NO_PRIV_RANGE | FILTER_FLAG_NO_RES_RANGE
+            ) !== false;
+        }
+        return true;
     }
 
     /** @param array<string, mixed> $params @param array<string, string> $headers @return array{0: string, 1: string}|null */
@@ -960,12 +1142,22 @@ final class McpServer
         ]);
     }
 
+    /** @return array<string, string> Header dasar respons, plus CORS bila origin lolos guard. */
+    private function responseHeaders(): array
+    {
+        $headers = ['Content-Type' => 'application/json; charset=utf-8', 'Cache-Control' => 'no-store'];
+        if ($this->corsOrigin !== null) {
+            $headers = array_merge($headers, self::corsResponseHeaders($this->corsOrigin, $this->config));
+        }
+        return $headers;
+    }
+
     /** @param array<string, mixed> $result @return array{httpStatus: int, headers: array<string, string>, body: array<string, mixed>} */
     private function result(int|string $id, array $result): array
     {
         return [
             'httpStatus' => 200,
-            'headers' => ['Content-Type' => 'application/json; charset=utf-8', 'Cache-Control' => 'no-store'],
+            'headers' => $this->responseHeaders(),
             'body' => ['jsonrpc' => '2.0', 'id' => $id, 'result' => $result],
         ];
     }
@@ -973,7 +1165,7 @@ final class McpServer
     /** @return array{httpStatus: int, headers: array<string, string>, body: array<string, mixed>} */
     private function error(int|string|null $id, int $httpStatus, int $code, string $message, string $errorCode): array
     {
-        $headers = ['Content-Type' => 'application/json; charset=utf-8', 'Cache-Control' => 'no-store'];
+        $headers = $this->responseHeaders();
         if ($httpStatus === 401) {
             $issuer = rtrim((string) ($this->config['issuer_url'] ?? ''), '/');
             if ($issuer === '') {

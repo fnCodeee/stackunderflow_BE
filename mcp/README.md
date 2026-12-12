@@ -97,6 +97,32 @@ Restart backend lokal setelah mengubah `.env`, karena env dibaca saat
 server start. Lalu login frontend lokal, buka Settings -> Account,
 buat token MCP, dan salin token mentahnya sekali itu.
 
+## Claude.ai lewat tunnel HTTPS
+
+Client browser seperti Claude.ai mengirim header `Origin`, dan guard
+MCP memvalidasinya. Origin loopback selalu boleh untuk dev lokal.
+`https://claude.ai` hanya boleh bila issuer/resource MCP adalah
+HTTPS publik, atau bila disebut eksplisit di `MCP_ALLOWED_ORIGINS`
+(pisah koma). Origin lain ditolak 403 `origin_forbidden`, dan
+preflight `OPTIONS` untuk origin yang boleh membalas header CORS
+endpoint MCP, discovery, dan OAuth.
+
+Untuk tunnel Cloudflare ke backend lokal, arahkan hostname tunnel ke
+`http://127.0.0.1:8000`, lalu set di `.env` backend:
+
+```env
+MCP_ENABLED=1
+MCP_PAT_ENABLED=1
+MCP_OAUTH_ENABLED=1
+MCP_ISSUER_URL=https://mcp-underflow.lorem.web.id
+MCP_RESOURCE_URL=https://mcp-underflow.lorem.web.id/mcp
+```
+
+`MCP_ALLOWED_ORIGINS` tidak wajib di mode ini karena issuer/resource
+sudah HTTPS publik. Restart backend setelah mengubah `.env`, lalu
+tambahkan custom connector di Claude.ai dengan URL
+`https://mcp-underflow.lorem.web.id/mcp`.
+
 Token dev env Fase 0 masih bisa dipakai untuk tool diagnostik
 non-production:
 
@@ -121,6 +147,7 @@ protocolVersion, clientInfo, dan clientCapabilities.
 
 ```powershell
 php scripts/test-mcp-fase0.php
+php scripts/test-mcp-origin.php
 php scripts/test-mcp-fase1.php
 php scripts/test-mcp-collab-tasks.php
 php scripts/test-mcp-oauth.php
