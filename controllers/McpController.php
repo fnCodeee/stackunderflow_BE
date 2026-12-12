@@ -51,6 +51,7 @@ final class McpController
             'listMyCollaborations' => static fn (string $userId, array $args): array => CollaborationService::listMine($userId, $args),
             'listMyTasks' => static fn (string $userId, array $args): array => PlannerService::listMyTasks($userId, $args),
             'listPlannerMembers' => static fn (string $userId, array $args): array => PlannerService::listMembers($userId, $args),
+            'listSkills' => static fn (string $userId, array $args): array => McpWriteService::listSkills($userId, $args),
             'writeTool' => static fn (string $userId, string $tool, array $args): array => McpWriteService::call($userId, $tool, $args),
             'listApplicants' => static fn (string $userId, array $args): array => McpWriteService::listApplicants($userId, $args),
             'getApplicant' => static fn (string $userId, array $args): array => McpWriteService::getApplicant($userId, $args),

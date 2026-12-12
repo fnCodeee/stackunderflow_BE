@@ -66,6 +66,7 @@ final class McpServer
         'search_collaborations' => 'collab:read',
         'get_collaboration' => 'collab:read',
         'list_my_collaborations' => 'collab:read',
+        'list_skills' => 'collab:read',
         'list_my_tasks' => 'tasks:read',
         'list_planner_members' => 'tasks:read',
         'create_task' => 'tasks:write',
@@ -73,6 +74,7 @@ final class McpServer
         'complete_task' => 'tasks:write',
         'reopen_task' => 'tasks:write',
         'set_planner_member_role' => 'tasks:write',
+        'create_skill' => 'collab:write',
         'create_collaboration' => 'collab:write',
         'create_post' => 'posts:write',
         'apply_to_collaboration' => 'applications:write',
@@ -83,7 +85,7 @@ final class McpServer
     /** Tool tulis: butuh MCP_WRITE_ENABLED selain scope-nya. */
     private const WRITE_TOOLS = [
         'create_task', 'update_task', 'complete_task', 'reopen_task', 'set_planner_member_role',
-        'create_collaboration', 'create_post', 'apply_to_collaboration',
+        'create_skill', 'create_collaboration', 'create_post', 'apply_to_collaboration',
     ];
 
     /** Tool sensitif: butuh MCP_SENSITIVE_TOOLS_ENABLED selain scope. */
@@ -108,7 +110,7 @@ final class McpServer
      * @param array<string, mixed> $config
      * @param array<string, callable> $deps authenticatePat, authenticateOAuth, getMyProfile,
      *        searchCollaborations, getCollaboration, listMyCollaborations,
-     *        listMyTasks, listPlannerMembers, writeTool, listApplicants, getApplicant, audit
+     *        listMyTasks, listPlannerMembers, listSkills, writeTool, listApplicants, getApplicant, audit
      */
     public function __construct(array $config, array $deps = [])
     {
@@ -670,7 +672,7 @@ final class McpServer
 
     private function instructions(): string
     {
-        return 'Underflow MCP. Diagnostic tools need no data scope. Read tools need profile:read, collab:read, or tasks:read; planner member roles are listed with tasks:read and changed only by the collaboration owner with tasks:write. Write tools need tasks:write, collab:write, posts:write, or applications:write plus the server write flag; they first return a confirmation_required preview and only change data when repeated with confirm=true and the same idempotency_key. Applicant tools need applicants:read plus the sensitive-tools flag and only work for the collaboration owner. Results contain safe fields only.';
+        return 'Underflow MCP. Diagnostic tools need no data scope. Read tools need profile:read, collab:read, or tasks:read; planner member roles are listed with tasks:read and changed only by the collaboration owner with tasks:write. Skills usable in collaborations are listed with list_skills (collab:read); a custom private skill is created with create_skill (collab:write) and its returned id goes into create_collaboration skills_needed. Write tools need tasks:write, collab:write, posts:write, or applications:write plus the server write flag; they first return a confirmation_required preview and only change data when repeated with confirm=true and the same idempotency_key. Applicant tools need applicants:read plus the sensitive-tools flag and only work for the collaboration owner. Results contain safe fields only.';
     }
 
     /** @return array<string, mixed> */
@@ -848,6 +850,42 @@ final class McpServer
                     'additionalProperties' => false,
                 ],
                 'outputSchema' => $this->pageSchema($this->collaborationSchema()),
+                'annotations' => $annotations,
+            ];
+            $tools[] = [
+                'name' => 'list_skills',
+                'title' => 'List skills I can use',
+                'description' => 'List every skill the token owner can put on a collaboration: the standard system skills plus the owner private custom skills. Private skills of other users are never shown. Each skill carries its id for create_collaboration skills_needed, its name, scope (system or private), and is_mine. Also reports how many private skills the owner has and the private limit. Optional query filters by name substring. If a needed skill is missing, create it with create_skill.',
+                'inputSchema' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'query' => ['type' => 'string', 'maxLength' => 80, 'description' => 'Optional skill name substring filter.'],
+                    ],
+                    'additionalProperties' => false,
+                ],
+                'outputSchema' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'skills' => [
+                            'type' => 'array',
+                            'items' => [
+                                'type' => 'object',
+                                'properties' => [
+                                    'id' => ['type' => 'string'],
+                                    'name' => ['type' => 'string'],
+                                    'scope' => ['type' => 'string', 'enum' => ['system', 'private']],
+                                    'is_mine' => ['type' => 'boolean'],
+                                ],
+                                'required' => ['id', 'name', 'scope', 'is_mine'],
+                                'additionalProperties' => false,
+                            ],
+                        ],
+                        'private_count' => ['type' => 'integer'],
+                        'private_limit' => ['type' => 'integer'],
+                    ],
+                    'required' => ['skills', 'private_count', 'private_limit'],
+                    'additionalProperties' => false,
+                ],
                 'annotations' => $annotations,
             ];
         }
@@ -1066,9 +1104,26 @@ final class McpServer
 
         if (in_array('collab:write', $this->scopes(), true)) {
             $tools[] = [
+                'name' => 'create_skill',
+                'title' => 'Create a custom skill',
+                'description' => 'Create a private custom skill owned by the token owner, the same as Add a skill in the web create-collaboration form, so its id can go into create_collaboration skills_needed. Call list_skills first: if the name already exists as a system skill or the owner private skill, this returns that existing skill with status exists instead of duplicating it. Names follow the web rules (2 to 30 characters, letters, digits, spaces, and + # . / -) and each user can own at most 20 private skills. The new skill also appears on the owner profile. Without confirm=true this returns a confirmation_required preview and changes nothing.',
+                'inputSchema' => [
+                    'type' => 'object',
+                    'properties' => [
+                        'name' => ['type' => 'string', 'minLength' => 2, 'maxLength' => 30, 'description' => 'Custom skill name, for example Frontend.'],
+                        'idempotency_key' => $idempotencyKey,
+                        'confirm' => $confirm,
+                    ],
+                    'required' => ['name', 'idempotency_key'],
+                    'additionalProperties' => false,
+                ],
+                'outputSchema' => $outputSchema,
+                'annotations' => $annotations,
+            ];
+            $tools[] = [
                 'name' => 'create_collaboration',
                 'title' => 'Create a collaboration',
-                'description' => 'Publish a new open collaboration owned by the token owner, then queue it for AI moderation like a web-created collaboration. required_member counts the owner as the first member. skills_needed holds skill ids, for example from search_collaborations results. Without confirm=true this returns a confirmation_required preview and changes nothing.',
+                'description' => 'Publish a new open collaboration owned by the token owner, then queue it for AI moderation like a web-created collaboration. required_member counts the owner as the first member. skills_needed holds skill ids from list_skills, or the id returned by create_skill for a custom skill. Without confirm=true this returns a confirmation_required preview and changes nothing.',
                 'inputSchema' => [
                     'type' => 'object',
                     'properties' => [
@@ -1388,6 +1443,7 @@ final class McpServer
             'list_my_collaborations' => 'listMyCollaborations',
             'list_my_tasks' => 'listMyTasks',
             'list_planner_members' => 'listPlannerMembers',
+            'list_skills' => 'listSkills',
             default => '',
         };
         $handler = $this->deps[$depName] ?? null;
@@ -1419,7 +1475,11 @@ final class McpServer
             return $this->error($id, 503, -32000, 'Service is unavailable', 'service_unavailable');
         }
 
-        $objectType = $name === 'list_my_tasks' ? 'task' : 'collaboration';
+        $objectType = match ($name) {
+            'list_my_tasks' => 'task',
+            'list_skills' => 'skill',
+            default => 'collaboration',
+        };
         $objectId = $name === 'get_collaboration'
             ? (string) $normalized['id']
             : (isset($normalized['collaboration_id']) ? (string) $normalized['collaboration_id'] : null);
@@ -1584,6 +1644,7 @@ final class McpServer
             'update_task' => ['task_id', 'title', 'description', 'assignee_id', 'start_date', 'due_date', 'status', 'idempotency_key', 'confirm'],
             'complete_task', 'reopen_task' => ['task_id', 'idempotency_key', 'confirm'],
             'set_planner_member_role' => ['collaboration_id', 'user_id', 'role', 'idempotency_key', 'confirm'],
+            'create_skill' => ['name', 'idempotency_key', 'confirm'],
             'create_collaboration' => ['title', 'description', 'skills_needed', 'required_member', 'type', 'due_date', 'idempotency_key', 'confirm'],
             'create_post' => ['content', 'external_url', 'idempotency_key', 'confirm'],
             'apply_to_collaboration' => ['collaboration_id', 'message', 'idempotency_key', 'confirm'],
@@ -1619,6 +1680,7 @@ final class McpServer
         $requiredText = match ($name) {
             'create_task', 'create_collaboration' => ['title' => 200],
             'create_post' => ['content' => 4000],
+            'create_skill' => ['name' => 30],
             default => [],
         };
         if ($name === 'create_collaboration') {
@@ -1817,6 +1879,7 @@ final class McpServer
             'list_my_collaborations' => ['status', 'page', 'limit'],
             'list_my_tasks' => ['status', 'collaboration_id', 'due_from', 'due_to', 'page', 'limit'],
             'list_planner_members' => ['collaboration_id'],
+            'list_skills' => ['query'],
             default => [],
         };
         foreach (array_keys($arguments) as $key) {
@@ -1845,6 +1908,10 @@ final class McpServer
             if (trim($value) !== '') {
                 $out[$field] = trim($value);
             }
+        }
+
+        if ($name === 'list_skills') {
+            return [$out, null];
         }
 
         $enums = [

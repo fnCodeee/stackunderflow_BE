@@ -92,6 +92,7 @@ function server(bool $write = true, bool $sensitive = true): McpServer
         'listMyCollaborations' => static fn (string $userId, array $args): array => CollaborationService::listMine($userId, $args),
         'listMyTasks' => static fn (string $userId, array $args): array => PlannerService::listMyTasks($userId, $args),
         'listPlannerMembers' => static fn (string $userId, array $args): array => PlannerService::listMembers($userId, $args),
+        'listSkills' => static fn (string $userId, array $args): array => McpWriteService::listSkills($userId, $args),
         'writeTool' => static fn (string $userId, string $tool, array $args): array => McpWriteService::call($userId, $tool, $args),
         'listApplicants' => static fn (string $userId, array $args): array => McpWriteService::listApplicants($userId, $args),
         'getApplicant' => static fn (string $userId, array $args): array => McpWriteService::getApplicant($userId, $args),
@@ -223,11 +224,13 @@ try {
     $list = $srv->handle(mcpRequest('tools/list'), mcpHeaders('tools/list', null, $ownerRaw));
     $tools = $list['body']['result']['tools'] ?? [];
     $names = array_column($tools, 'name');
-    $writeTools = ['create_task', 'update_task', 'complete_task', 'reopen_task', 'set_planner_member_role', 'create_collaboration', 'create_post', 'apply_to_collaboration'];
+    $writeTools = ['create_task', 'update_task', 'complete_task', 'reopen_task', 'set_planner_member_role', 'create_skill', 'create_collaboration', 'create_post', 'apply_to_collaboration'];
     check('tools/list memuat write + applicants', array_diff(
         [...$writeTools, 'list_applicants', 'get_applicant'], $names
     ) === [], implode(',', $names));
     check('tools/list memuat list_planner_members', in_array('list_planner_members', $names, true));
+    check('tools/list memuat list_skills', in_array('list_skills', $names, true));
+    check('tools/list total 20 tool', count($names) === 20, implode(',', $names));
     $annOk = true;
     foreach ($tools as $tool) {
         if (in_array($tool['name'] ?? '', $writeTools, true)) {
@@ -263,7 +266,7 @@ try {
         }
     };
     foreach ($tools as $tool) {
-        if (in_array($tool['name'] ?? '', [...$writeTools, 'list_planner_members', 'list_applicants', 'get_applicant'], true)) {
+        if (in_array($tool['name'] ?? '', [...$writeTools, 'list_planner_members', 'list_skills', 'list_applicants', 'get_applicant'], true)) {
             $walkSchema($tool['inputSchema'] ?? []);
             if (in_array($tool['name'] ?? '', $writeTools, true)) {
                 $walkSchema($tool['outputSchema'] ?? []);
@@ -277,19 +280,25 @@ try {
     check('token lama tidak melihat tool baru', array_intersect(
         [...$writeTools, 'list_applicants', 'get_applicant'], $oldNames
     ) === []);
+    check('token collab:read melihat list_skills', in_array('list_skills', $oldNames, true));
 
     $srvOff = server(false, false);
     $listOff = $srvOff->handle(mcpRequest('tools/list'), mcpHeaders('tools/list', null, $ownerRaw));
     $offNames = array_column($listOff['body']['result']['tools'] ?? [], 'name');
     check('flag off menyembunyikan write + sensitive', array_intersect(
         [...$writeTools, 'list_applicants', 'get_applicant'], $offNames
-    ) === [] && in_array('list_my_tasks', $offNames, true) && in_array('list_planner_members', $offNames, true));
+    ) === [] && in_array('list_my_tasks', $offNames, true) && in_array('list_planner_members', $offNames, true)
+        && in_array('list_skills', $offNames, true));
 
     // --- scope + flag denial ---
     $denied = callTool($srv, 'create_task', [
         'collaboration_id' => $boardId, 'title' => 'x', 'idempotency_key' => 'old-token-1', 'confirm' => true,
     ], $oldRaw);
     check('token lama ditolak scope tasks:write', $denied['httpStatus'] === 403 && errorCode($denied) === 'insufficient_scope');
+    $deniedSkill = callTool($srv, 'create_skill', [
+        'name' => 'Denied Skill', 'idempotency_key' => 'old-skill-1', 'confirm' => true,
+    ], $oldRaw);
+    check('token lama ditolak scope collab:write untuk create_skill', $deniedSkill['httpStatus'] === 403 && errorCode($deniedSkill) === 'insufficient_scope');
     $deniedApplicants = callTool($srv, 'list_applicants', ['collaboration_id' => $openId], $oldRaw);
     check('token lama ditolak scope applicants:read', $deniedApplicants['httpStatus'] === 403 && errorCode($deniedApplicants) === 'insufficient_scope');
 
@@ -549,11 +558,95 @@ try {
     check('set_planner_member_role token lama ditolak scope tasks:write', $roleOldScope['httpStatus'] === 403
         && errorCode($roleOldScope) === 'insufficient_scope');
 
+    // --- list_skills + create_skill (custom skill) ---
+    $skillList = callTool($srv, 'list_skills', [], $ownerRaw);
+    $listedSkills = structured($skillList)['skills'] ?? [];
+    $listedById = [];
+    foreach ($listedSkills as $row) {
+        $listedById[(string) ($row['id'] ?? '')] = $row;
+    }
+    check('list_skills memuat private sendiri, bukan punya orang', $skillList['httpStatus'] === 200
+        && ($listedById[$skillMine]['scope'] ?? '') === 'private'
+        && ($listedById[$skillMine]['is_mine'] ?? null) === true
+        && !isset($listedById[$skillTheirs])
+        && (structured($skillList)['private_limit'] ?? null) === 20
+        && (structured($skillList)['private_count'] ?? 0) >= 1, json_encode(structured($skillList)));
+    $systemSkill = null;
+    foreach ($listedSkills as $row) {
+        if (($row['scope'] ?? '') === 'system') {
+            $systemSkill = $row;
+            break;
+        }
+    }
+    check('list_skills memuat skill system', $systemSkill !== null
+        && ($systemSkill['is_mine'] ?? null) === false);
+    $skillQuery = callTool($srv, 'list_skills', ['query' => 'Mine' . $suffix], $ownerRaw);
+    check('list_skills query menyaring nama', array_column(structured($skillQuery)['skills'] ?? [], 'id') === [$skillMine]);
+
+    $customName = 'Front' . preg_replace('/(.)\1+/', '$1', $suffix);
+    $countNamedSkill = static function () use ($pdo, $customName): int {
+        $stmt = $pdo->prepare('SELECT COUNT(*) FROM skills WHERE LOWER(skill_name) = LOWER(?)');
+        $stmt->execute([$customName]);
+        return (int) $stmt->fetchColumn();
+    };
+    $skillArgs = ['name' => $customName, 'idempotency_key' => 'create-skill-' . $suffix];
+    $skillPreview = callTool($srv, 'create_skill', $skillArgs, $ownerRaw);
+    check('preview create_skill tidak mutasi', (structured($skillPreview)['status'] ?? '') === 'confirmation_required'
+        && (structured($skillPreview)['summary']['name'] ?? '') === $customName
+        && (structured($skillPreview)['summary']['already_exists'] ?? null) === false
+        && $countNamedSkill() === 0, json_encode(structured($skillPreview)));
+    $skillCreated = callTool($srv, 'create_skill', [...$skillArgs, 'confirm' => true], $ownerRaw);
+    $createdSkill = structured($skillCreated)['skill'] ?? [];
+    $createdSkillId = (string) ($createdSkill['id'] ?? '');
+    if ($createdSkillId !== '') {
+        $skillIds[] = $createdSkillId;
+    }
+    check('create_skill confirm membuat private skill', $skillCreated['httpStatus'] === 200
+        && (structured($skillCreated)['status'] ?? '') === 'created'
+        && $createdSkillId !== ''
+        && ($createdSkill['name'] ?? '') === $customName
+        && ($createdSkill['scope'] ?? '') === 'private'
+        && ($createdSkill['is_mine'] ?? null) === true, json_encode(structured($skillCreated)));
+    check('create_skill ter-link ke profil pemilik', (static function () use ($pdo, $ownerId, $createdSkillId): bool {
+        $stmt = $pdo->prepare('SELECT COUNT(*) FROM user_skill WHERE user_id = ? AND skill_id = ?');
+        $stmt->execute([$ownerId, $createdSkillId]);
+        return (int) $stmt->fetchColumn() === 1;
+    })());
+    $skillReplay = callTool($srv, 'create_skill', [...$skillArgs, 'confirm' => true], $ownerRaw);
+    check('create_skill replay tanpa duplikat', (structured($skillReplay)['skill']['id'] ?? '') === $createdSkillId
+        && (structured($skillReplay)['idempotent_replay'] ?? null) === true
+        && $countNamedSkill() === 1);
+    $skillDup = callTool($srv, 'create_skill', [
+        'name' => mb_strtolower($customName), 'idempotency_key' => 'dup-skill-' . $suffix, 'confirm' => true,
+    ], $ownerRaw);
+    check('create_skill duplikat mengembalikan yang sudah ada', $skillDup['httpStatus'] === 200
+        && (structured($skillDup)['status'] ?? '') === 'exists'
+        && (structured($skillDup)['skill']['id'] ?? '') === $createdSkillId
+        && $countNamedSkill() === 1, json_encode(structured($skillDup)));
+    if ($systemSkill !== null) {
+        $skillSystemDup = callTool($srv, 'create_skill', [
+            'name' => (string) $systemSkill['name'], 'idempotency_key' => 'sys-skill-' . $suffix, 'confirm' => true,
+        ], $ownerRaw);
+        check('create_skill nama system mengembalikan skill system', $skillSystemDup['httpStatus'] === 200
+            && (structured($skillSystemDup)['status'] ?? '') === 'exists'
+            && (structured($skillSystemDup)['skill']['id'] ?? '') === (string) $systemSkill['id']
+            && (structured($skillSystemDup)['skill']['scope'] ?? '') === 'system');
+    }
+    $skillBlocked = callTool($srv, 'create_skill', [
+        'name' => 'Slot Gacor', 'idempotency_key' => 'blocked-skill-' . $suffix, 'confirm' => true,
+    ], $ownerRaw);
+    check('create_skill nama terlarang ditolak SkillGuard', $skillBlocked['httpStatus'] === 400
+        && errorCode($skillBlocked) === 'invalid_skill_name');
+    $skillBadFormat = callTool($srv, 'create_skill', [
+        'name' => 'x', 'idempotency_key' => 'short-skill-' . $suffix, 'confirm' => true,
+    ], $ownerRaw);
+    check('create_skill nama terlalu pendek ditolak', $skillBadFormat['httpStatus'] === 400);
+
     // --- create_collaboration ---
     $collabArgs = [
         'title' => $marker . ' New Collab',
         'description' => 'Built through MCP write test',
-        'skills_needed' => [$skillMine],
+        'skills_needed' => [$createdSkillId],
         'required_member' => 4,
         'type' => 'portfolio',
         'due_date' => '2027-12-01',
@@ -586,6 +679,22 @@ try {
         'idempotency_key' => 'past-due-' . $suffix, 'confirm' => true,
     ], $ownerRaw);
     check('due_date masa lalu ditolak', $pastDue['httpStatus'] === 400);
+
+    // Batas 20 private skill: penuhi kuota owner lalu coba buat lagi.
+    $privateNow = (int) $pdo->query(
+        "SELECT COUNT(*) FROM skills WHERE scope = 'private' AND created_by = '{$ownerId}'"
+    )->fetchColumn();
+    for ($i = $privateNow; $i < 20; $i++) {
+        $fillerId = uuid();
+        $skillIds[] = $fillerId;
+        $pdo->prepare('INSERT INTO skills (id, skill_name, scope, created_by) VALUES (?, ?, ?, ?)')
+            ->execute([$fillerId, 'Filler' . $i . $suffix, 'private', $ownerId]);
+    }
+    $skillCap = callTool($srv, 'create_skill', [
+        'name' => 'Over Cap Skill', 'idempotency_key' => 'cap-skill-' . $suffix, 'confirm' => true,
+    ], $ownerRaw);
+    check('create_skill melewati batas 20 ditolak', $skillCap['httpStatus'] === 400
+        && errorCode($skillCap) === 'private_skill_limit');
 
     // --- create_post ---
     $postArgs = [
@@ -731,6 +840,21 @@ try {
     );
     $auditListMembers->execute([$ownerId, $boardId]);
     check('audit list planner members tercatat', (int) $auditListMembers->fetchColumn() >= 1);
+    $auditSkillPreview = $pdo->prepare(
+        "SELECT COUNT(*) FROM mcp_audit_logs WHERE user_id = ? AND tool_name = 'create_skill' AND status = 'preview'"
+    );
+    $auditSkillPreview->execute([$ownerId]);
+    check('audit preview create_skill tercatat', (int) $auditSkillPreview->fetchColumn() >= 1);
+    $auditSkillSuccess = $pdo->prepare(
+        "SELECT COUNT(*) FROM mcp_audit_logs WHERE user_id = ? AND tool_name = 'create_skill' AND status = 'success' AND object_type = 'skill' AND object_id = ?"
+    );
+    $auditSkillSuccess->execute([$ownerId, $createdSkillId]);
+    check('audit success create_skill dengan object skill', (int) $auditSkillSuccess->fetchColumn() >= 1);
+    $auditListSkills = $pdo->prepare(
+        "SELECT COUNT(*) FROM mcp_audit_logs WHERE user_id = ? AND tool_name = 'list_skills' AND status = 'success' AND object_type = 'skill'"
+    );
+    $auditListSkills->execute([$ownerId]);
+    check('audit list_skills tercatat', (int) $auditListSkills->fetchColumn() >= 1);
     $auditApplicants = $pdo->prepare(
         "SELECT COUNT(*) FROM mcp_audit_logs WHERE user_id = ? AND tool_name = 'list_applicants' AND status = 'success'"
     );

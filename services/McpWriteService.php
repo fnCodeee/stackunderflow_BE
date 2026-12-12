@@ -27,6 +27,10 @@ declare(strict_types=1);
  *   AI moderator, sama seperti jalur web.
  * - Apply tidak pernah auto-accept: hasilnya pending, inbox dan
  *   notifikasi owner mengikuti jalur web (best-effort).
+ * - Skill custom mengikuti web Add a skill: SkillGuard yang sama,
+ *   maksimal 20 private skill per user, nama yang sudah ada (system
+ *   atau private milik sendiri) dikembalikan apa adanya tanpa
+ *   duplikat, dan skill baru ter-link ke profil pemilik.
  * - Applicants hanya untuk owner collaboration. Email dan field
  *   internal tidak pernah keluar; yang keluar profil publik, skill,
  *   social link publik, pitch, status, dan waktu apply.
@@ -45,6 +49,8 @@ require_once BASE_PATH . '/models/InboxModel.php';
 require_once BASE_PATH . '/models/NotificationModel.php';
 require_once BASE_PATH . '/models/AiModerationService.php';
 require_once BASE_PATH . '/models/ProfileModel.php';
+require_once BASE_PATH . '/models/UserSkillModel.php';
+require_once BASE_PATH . '/utils/SkillGuard.php';
 require_once BASE_PATH . '/services/CollaborationService.php';
 require_once BASE_PATH . '/services/McpTokenService.php';
 require_once BASE_PATH . '/utils/Realtime.php';
@@ -80,6 +86,7 @@ final class McpWriteService
             'complete_task' => self::prepareSetTaskDone($userId, $args, true)['summary'],
             'reopen_task' => self::prepareSetTaskDone($userId, $args, false)['summary'],
             'set_planner_member_role' => self::prepareSetPlannerMemberRole($userId, $args)['summary'],
+            'create_skill' => self::prepareCreateSkill($userId, $args)['summary'],
             'create_collaboration' => self::prepareCreateCollaboration($userId, $args)['summary'],
             'create_post' => self::prepareCreatePost($userId, $args)['summary'],
             'apply_to_collaboration' => self::prepareApply($userId, $args)['summary'],
@@ -152,6 +159,7 @@ final class McpWriteService
                 'complete_task' => self::executeSetTaskDone($userId, $args, true),
                 'reopen_task' => self::executeSetTaskDone($userId, $args, false),
                 'set_planner_member_role' => self::executeSetPlannerMemberRole($userId, $args),
+                'create_skill' => self::executeCreateSkill($userId, $args),
                 'create_collaboration' => self::executeCreateCollaboration($userId, $args),
                 'create_post' => self::executeCreatePost($userId, $args),
                 'apply_to_collaboration' => self::executeApply($userId, $args),
@@ -635,6 +643,135 @@ final class McpWriteService
         ];
     }
 
+    // ── list_skills + create_skill ────────────────────────────────────
+
+    /**
+     * Katalog skill yang boleh dipakai token owner: system + private
+     * milik sendiri. Private milik user lain tidak pernah keluar.
+     *
+     * @param array<string, mixed> $args
+     * @return array<string, mixed>
+     */
+    public static function listSkills(string $userId, array $args): array
+    {
+        $query = isset($args['query']) ? mb_strtolower(trim((string) $args['query'])) : '';
+        $skills = [];
+        foreach (SkillModel::getVisibleForUser($userId) as $row) {
+            $presented = self::presentSkill($row, $userId);
+            if ($query !== '' && !str_contains(mb_strtolower($presented['name']), $query)) {
+                continue;
+            }
+            $skills[] = $presented;
+        }
+        return [
+            'skills' => $skills,
+            'private_count' => SkillModel::countPrivateForUser($userId),
+            'private_limit' => SkillGuard::MAX_PRIVATE_PER_USER,
+        ];
+    }
+
+    /** @param array<string, mixed> $row @return array{id: string, name: string, scope: string, is_mine: bool} */
+    private static function presentSkill(array $row, string $userId): array
+    {
+        return [
+            'id' => (string) $row['id'],
+            'name' => (string) $row['skill_name'],
+            'scope' => (string) $row['scope'],
+            'is_mine' => ($row['created_by'] ?? null) === $userId,
+        ];
+    }
+
+    /** Skill system / private milik sendiri dengan nama itu, bila ada. */
+    private static function findVisibleSkillByName(string $userId, string $name): ?array
+    {
+        foreach (SkillModel::getVisibleForUser($userId) as $row) {
+            if (mb_strtolower((string) $row['skill_name']) === mb_strtolower($name)) {
+                return self::presentSkill($row, $userId);
+            }
+        }
+        return null;
+    }
+
+    /** @param array<string, mixed> $args @return array{summary: array<string, mixed>, existing: array<string, mixed>|null, name: string} */
+    private static function prepareCreateSkill(string $userId, array $args): array
+    {
+        $name = trim((string) $args['name']);
+        $guardError = SkillGuard::validateName($name);
+        if ($guardError !== null) {
+            throw new McpDomainException(400, 'invalid_skill_name', $guardError);
+        }
+        $existing = self::findVisibleSkillByName($userId, $name);
+        $privateCount = SkillModel::countPrivateForUser($userId);
+        if ($existing === null && $privateCount >= SkillGuard::MAX_PRIVATE_PER_USER) {
+            throw new McpDomainException(400, 'private_skill_limit', SkillGuard::MSG_CAP);
+        }
+        return [
+            'existing' => $existing,
+            'name' => $name,
+            'summary' => [
+                'action' => 'create_skill',
+                'name' => $existing['name'] ?? $name,
+                'already_exists' => $existing !== null,
+                'skill' => $existing,
+                'private_count' => $privateCount,
+                'private_limit' => SkillGuard::MAX_PRIVATE_PER_USER,
+                'note' => $existing !== null
+                    ? 'This skill already exists and can be used as-is; confirming returns it without creating a duplicate.'
+                    : 'Creates a private custom skill owned by you, shown on your profile, usable in create_collaboration skills_needed.',
+                '_audit' => ['object_type' => 'skill', 'object_id' => $existing['id'] ?? null],
+            ],
+        ];
+    }
+
+    /** @param array<string, mixed> $args @return array<string, mixed> */
+    private static function executeCreateSkill(string $userId, array $args): array
+    {
+        $prepared = self::prepareCreateSkill($userId, $args);
+        if ($prepared['existing'] !== null) {
+            return [
+                'status' => 'exists',
+                'created' => false,
+                'skill' => $prepared['existing'],
+                'private_count' => SkillModel::countPrivateForUser($userId),
+                'private_limit' => SkillGuard::MAX_PRIVATE_PER_USER,
+                '_audit' => ['object_type' => 'skill', 'object_id' => $prepared['existing']['id']],
+            ];
+        }
+        try {
+            $created = SkillModel::createPrivate($prepared['name'], $userId);
+        } catch (InvalidArgumentException) {
+            // Balapan dengan pembuatan lain: kembalikan yang sudah ada.
+            $existing = self::findVisibleSkillByName($userId, $prepared['name']);
+            if ($existing === null) {
+                throw new McpDomainException(409, 'skill_exists', 'A skill with that name already exists. Call list_skills to get its id.');
+            }
+            return [
+                'status' => 'exists',
+                'created' => false,
+                'skill' => $existing,
+                'private_count' => SkillModel::countPrivateForUser($userId),
+                'private_limit' => SkillGuard::MAX_PRIVATE_PER_USER,
+                '_audit' => ['object_type' => 'skill', 'object_id' => $existing['id']],
+            ];
+        }
+        // Sama seperti web: skill pribadi langsung tampil di profil
+        // pemilik. Kegagalan relasi tidak menggagalkan pembuatan.
+        try {
+            UserSkillModel::add($userId, (string) $created['id']);
+        } catch (Throwable $linkError) {
+            error_log('[MCP SKILL LINK] ' . $linkError->getMessage());
+        }
+        $skill = self::presentSkill($created, $userId);
+        return [
+            'status' => 'created',
+            'created' => true,
+            'skill' => $skill,
+            'private_count' => SkillModel::countPrivateForUser($userId),
+            'private_limit' => SkillGuard::MAX_PRIVATE_PER_USER,
+            '_audit' => ['object_type' => 'skill', 'object_id' => $skill['id']],
+        ];
+    }
+
     // ── create_collaboration ──────────────────────────────────────────
 
     /** @param array<string, mixed> $args @return array{summary: array<string, mixed>} */
@@ -643,7 +780,7 @@ final class McpWriteService
         $skillIds = array_values(array_unique(array_map('strval', $args['skills_needed'])));
         $skillError = SkillModel::validateUsageForUser($skillIds, $userId);
         if ($skillError !== null) {
-            throw new McpDomainException(400, 'invalid_skills', 'One or more skill ids are invalid or belong to another user. Use skill ids from search_collaborations results.');
+            throw new McpDomainException(400, 'invalid_skills', 'One or more skill ids are invalid or belong to another user. Use skill ids from list_skills, or create a custom skill with create_skill.');
         }
         $dueDate = $args['due_date'] ?? null;
         if ($dueDate !== null && (string) $dueDate < date('Y-m-d')) {

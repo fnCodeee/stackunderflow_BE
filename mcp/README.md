@@ -45,7 +45,7 @@ session.
   koneksi OAuth lama tidak otomatis mendapat scope baru; buat token baru
   atau reconnect dan setujui consent baru.
 - Tool tulis (`create_task`, `update_task`, `complete_task`,
-  `reopen_task`, `set_planner_member_role`, `create_collaboration`, `create_post`,
+  `reopen_task`, `set_planner_member_role`, `create_skill`, `create_collaboration`, `create_post`,
   `apply_to_collaboration`) hanya tampil dan jalan bila
   `MCP_WRITE_ENABLED=1`. Panggilan tanpa `confirm=true` mengembalikan
   preview `confirmation_required` tanpa mengubah data; ulangi persis
@@ -62,6 +62,14 @@ session.
   `pm` atau kembali `member`, planner harus aktif, dan role owner tidak
   bisa diubah. Preview, confirm, idempotency, dan audit sama seperti
   tool tulis lain.
+- `list_skills` (`collab:read`) mengembalikan skill system plus
+  private custom milik token owner (private orang lain tidak pernah
+  keluar), lengkap dengan `private_count`/`private_limit`.
+  `create_skill` (`collab:write`) membuat private custom skill seperti
+  Add a skill di web: SkillGuard yang sama, maksimal 20 per user,
+  nama yang sudah ada dikembalikan apa adanya (`status: exists`)
+  tanpa duplikat, dan skill baru ter-link ke profil pemilik. Id dari
+  keduanya dipakai di `create_collaboration` `skills_needed`.
 - `create_collaboration` dan `create_post` publish-first lalu masuk
   antrean AI moderator, sama seperti jalur web. `apply_to_collaboration`
   hasilnya pending, tidak pernah auto-accept.
