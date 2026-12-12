@@ -29,7 +29,7 @@
  *     ↓
  *   [8] new Router()              → buat instance router
  *     ↓
- *   [9] load routes/api.php       → daftarkan semua route ke $router
+ *   [9] load routes/api.php + routes/mcp.php → daftarkan route API dan MCP
  *     ↓
  *  [10] $router->dispatch()       → cocokkan URI + method → jalankan handler
  *     ↓
@@ -96,6 +96,7 @@ $router = new Router();
 // routes/api.php mendaftarkan semua route ke $router.
 // $router tersedia karena berada di scope yang sama (bukan di dalam function/class).
 require_once BASE_PATH . '/routes/api.php';
+require_once BASE_PATH . '/routes/mcp.php';
 
 // ── [10] Dispatch request ────────────────────────────────────────────────────
 // Router memeriksa $_SERVER['REQUEST_METHOD'] dan $_SERVER['REQUEST_URI'],
