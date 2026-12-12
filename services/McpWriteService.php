@@ -9,12 +9,21 @@ declare(strict_types=1);
  * Pola konfirmasi untuk client legacy seperti Claude.ai: panggilan
  * tanpa confirm=true hanya memvalidasi domain dan mengembalikan
  * proposal (status confirmation_required + confirm_arguments persis
- * yang harus diulang). Tidak ada mutasi dan tidak ada baris
- * idempotency yang dibuat pada preview. Panggilan dengan confirm=true
- * mengeksekusi lewat dedupe idempotency: baris reservasi dibuat dulu
- * (unik per user+tool+key), hasil disimpan untuk replay, payload
- * berbeda dengan key sama ditolak sebagai konflik. Kegagalan domain
- * melepas reservasi supaya key bisa dipakai lagi setelah diperbaiki.
+ * yang harus diulang) plus confirmation_token sekali pakai dari
+ * server, terikat user+client+tool+idempotency_key+hash argumen
+ * dan berlaku 300 detik. Tidak ada mutasi dan tidak ada baris
+ * idempotency yang dibuat pada preview. Panggilan dengan
+ * confirm=true wajib membawa token itu; token dikonsumsi sekali
+ * dan quota harian MCP direservasi sebelum eksekusi, lalu dilepas
+ * bila eksekusi gagal, replay, atau tidak ada mutasi. Eksekusi
+ * lewat dedupe idempotency: baris reservasi dibuat dulu (unik per
+ * user+tool+key), hasil disimpan untuk replay, payload berbeda
+ * dengan key sama ditolak sebagai konflik. Replay hasil tersimpan
+ * hanya dikembalikan bila token yang dibawa memang diterbitkan
+ * untuk argumen persis itu, dan tidak menghitung quota lagi.
+ * Kegagalan domain melepas reservasi supaya key bisa dipakai lagi
+ * setelah diperbaiki, tapi token yang sudah terkonsumsi hangus:
+ * preview ulang untuk token baru.
  *
  * Aturan domain mengikuti controller web yang sudah ada:
  * - Planner: member membuat task untuk diri sendiri, owner/PM boleh
@@ -53,6 +62,7 @@ require_once BASE_PATH . '/models/UserSkillModel.php';
 require_once BASE_PATH . '/utils/SkillGuard.php';
 require_once BASE_PATH . '/services/CollaborationService.php';
 require_once BASE_PATH . '/services/McpTokenService.php';
+require_once BASE_PATH . '/services/McpSecurityService.php';
 require_once BASE_PATH . '/utils/Realtime.php';
 
 final class McpWriteService
@@ -67,18 +77,111 @@ final class McpWriteService
      * @param array<string, mixed> $args
      * @return array<string, mixed>
      */
-    public static function call(string $userId, string $tool, array $args): array
+    public static function call(string $userId, string $tool, array $args, string $clientKey = 'unknown'): array
     {
         if (($args['confirm'] ?? false) !== true) {
-            return self::preview($userId, $tool, $args);
+            return self::preview($userId, $tool, $args, $clientKey);
         }
-        return self::executeIdempotent($userId, $tool, $args);
+        return self::confirm($userId, $tool, $args, $clientKey);
+    }
+
+    /**
+     * Jalur confirm=true: cek replay idempotent, reservasi quota
+     * harian, konsumsi confirmation token sekali pakai, baru
+     * eksekusi. Urutan ini menjaga token tidak hangus saat quota
+     * habis dan quota tidak terhitung saat token tidak valid.
+     *
+     * @param array<string, mixed> $args
+     * @return array<string, mixed>
+     */
+    private static function confirm(string $userId, string $tool, array $args, string $clientKey): array
+    {
+        $presented = $args['confirmation_token'] ?? null;
+        if (!is_string($presented) || $presented === '') {
+            throw new McpDomainException(
+                400,
+                'confirmation_token_required',
+                'confirmation_token from the confirmation_required preview is required with confirm=true. Preview first, show the summary to the user, then repeat the exact confirm_arguments after the user approves.'
+            );
+        }
+        $key = (string) $args['idempotency_key'];
+        $argsHash = McpSecurityService::argsHash($args);
+
+        $existing = self::findIdempotency($userId, $tool, $key);
+        if ($existing !== null) {
+            if (!hash_equals((string) $existing['request_hash'], $argsHash)) {
+                throw new McpDomainException(409, 'idempotency_conflict', 'This idempotency key was already used with different arguments. Use a new key for a different request.');
+            }
+            if ((string) $existing['status'] === 'completed' && is_string($existing['response_json'] ?? null)) {
+                $stored = json_decode((string) $existing['response_json'], true);
+                if (is_array($stored)) {
+                    if (!McpSecurityService::confirmationMatchesForReplay(
+                        $presented, $userId, $clientKey, $tool, $key, $argsHash
+                    )) {
+                        throw new McpDomainException(403, 'confirmation_invalid', 'confirmation_token does not match this user, client, tool, idempotency_key, and arguments. Preview again to get a new token.');
+                    }
+                    $stored['idempotent_replay'] = true;
+                    return $stored;
+                }
+            }
+            $age = time() - (int) strtotime((string) $existing['created_at']);
+            if ((string) $existing['status'] === 'pending' && $age <= self::PENDING_TTL_SECONDS) {
+                throw new McpDomainException(409, 'idempotency_in_progress', 'This idempotency key is being processed. Retry shortly.');
+            }
+        }
+
+        $quotaDate = null;
+        $retryAfter = McpSecurityService::reserveDailyQuota($userId, $tool, $quotaDate);
+        if ($retryAfter !== null) {
+            $limit = McpSecurityService::DAILY_QUOTAS[$tool] ?? 0;
+            throw new McpDomainException(
+                429,
+                'quota_exceeded',
+                'Daily MCP quota for ' . $tool . ' reached (' . $limit . ' per day). Retry after ' . $retryAfter . ' seconds.'
+            );
+        }
+        $quotaDate = (string) $quotaDate;
+
+        if (!McpSecurityService::consumeConfirmation($presented, $userId, $clientKey, $tool, $key, $argsHash)) {
+            McpSecurityService::releaseDailyQuota($userId, $tool, $quotaDate);
+            throw new McpDomainException(403, 'confirmation_invalid', 'confirmation_token is invalid, expired, already used, or does not match this user, client, tool, idempotency_key, and arguments. Preview again to get a new token.');
+        }
+
+        try {
+            $result = self::executeIdempotent($userId, $tool, $args);
+        } catch (Throwable $e) {
+            McpSecurityService::releaseDailyQuota($userId, $tool, $quotaDate);
+            throw $e;
+        }
+        // Replay dan hasil tanpa mutasi bukan write baru, jadi slot
+        // quota dikembalikan. Yang terhitung hanya write sukses.
+        if (($result['idempotent_replay'] ?? false) === true
+            || ($result['status'] ?? '') === 'exists'
+            || ($result['changed'] ?? null) === false
+            || ($result['already_in_state'] ?? null) === true) {
+            McpSecurityService::releaseDailyQuota($userId, $tool, $quotaDate);
+        }
+        return $result;
+    }
+
+    /** @return array<string, mixed>|null */
+    private static function findIdempotency(string $userId, string $tool, string $key): ?array
+    {
+        $stmt = getDB()->prepare(
+            'SELECT id, request_hash, status, response_json, created_at
+             FROM mcp_idempotency_keys
+             WHERE user_id = ? AND tool_name = ? AND idempotency_key = ?
+             LIMIT 1'
+        );
+        $stmt->execute([$userId, $tool, $key]);
+        $row = $stmt->fetch(PDO::FETCH_ASSOC);
+        return is_array($row) ? $row : null;
     }
 
     // ── Preview: validasi domain tanpa mutasi ─────────────────────────
 
     /** @param array<string, mixed> $args @return array<string, mixed> */
-    private static function preview(string $userId, string $tool, array $args): array
+    private static function preview(string $userId, string $tool, array $args, string $clientKey): array
     {
         $summary = match ($tool) {
             'create_task' => self::prepareCreateTask($userId, $args)['summary'],
@@ -92,16 +195,28 @@ final class McpWriteService
             'apply_to_collaboration' => self::prepareApply($userId, $args)['summary'],
             default => throw new McpDomainException(400, 'unknown_tool', 'Unknown write tool'),
         };
+        $issued = McpSecurityService::issueConfirmation(
+            $userId,
+            $clientKey,
+            $tool,
+            (string) $args['idempotency_key'],
+            McpSecurityService::argsHash($args)
+        );
         $confirmArguments = $args;
+        unset($confirmArguments['confirmation_token']);
         $confirmArguments['confirm'] = true;
-        return [
+        $confirmArguments['confirmation_token'] = $issued['confirmation_token'];
+        $result = [
             'status' => 'confirmation_required',
             'tool' => $tool,
             'summary' => $summary,
+            'expires_in' => $issued['expires_in'],
             'confirm_arguments' => $confirmArguments,
-            'message' => 'Nothing was changed yet. Show this summary to the user, and only repeat the call with confirm_arguments after the user approves.',
+            'message' => 'Nothing was changed yet. Show this summary to the user, and only repeat the call with the exact confirm_arguments, including confirmation_token, after the user approves. The token expires in 300 seconds and works once for these exact arguments.',
             '_audit' => $summary['_audit'] ?? ['object_type' => null, 'object_id' => null],
         ];
+        $result['confirmation_token'] = $issued['confirmation_token'];
+        return $result;
     }
 
     // ── Idempotency ───────────────────────────────────────────────────
@@ -110,9 +225,7 @@ final class McpWriteService
     private static function executeIdempotent(string $userId, string $tool, array $args): array
     {
         $key = (string) $args['idempotency_key'];
-        $hashArgs = $args;
-        unset($hashArgs['confirm']);
-        $requestHash = hash('sha256', (string) json_encode(self::sortRecursive($hashArgs), JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES));
+        $requestHash = McpSecurityService::argsHash($args);
         $pdo = getDB();
 
         $reservationId = self::reserve($pdo, $userId, $tool, $key, $requestHash);
@@ -213,17 +326,6 @@ final class McpWriteService
             }
             throw $e;
         }
-    }
-
-    private static function sortRecursive(mixed $value): mixed
-    {
-        if (!is_array($value)) {
-            return $value;
-        }
-        if (!array_is_list($value)) {
-            ksort($value);
-        }
-        return array_map(static fn (mixed $item): mixed => self::sortRecursive($item), $value);
     }
 
     // ── Akses planner ─────────────────────────────────────────────────
@@ -664,7 +766,7 @@ final class McpWriteService
             $skills[] = $presented;
         }
         return [
-            'skills' => $skills,
+            'skills' => array_slice($skills, 0, 200),
             'private_count' => SkillModel::countPrivateForUser($userId),
             'private_limit' => SkillGuard::MAX_PRIVATE_PER_USER,
         ];
@@ -1030,8 +1132,8 @@ final class McpWriteService
     public static function listApplicants(string $userId, array $args): array
     {
         $collab = self::ownedCollaboration((string) $args['collaboration_id'], $userId);
-        $page = max(1, min(1000, (int) ($args['page'] ?? 1)));
-        $limit = max(1, min(CollaborationService::MAX_LIMIT, (int) ($args['limit'] ?? CollaborationService::DEFAULT_LIMIT)));
+        $page = max(1, min(20, (int) ($args['page'] ?? 1)));
+        $limit = max(1, min(20, (int) ($args['limit'] ?? CollaborationService::DEFAULT_LIMIT)));
         $status = (string) ($args['status'] ?? 'all');
 
         $where = ['ca.collab_id = ?'];
@@ -1169,8 +1271,8 @@ final class McpWriteService
                     'display_name' => $fullName !== '' ? $fullName : $username,
                     'bio' => self::cap((string) ($row['bio'] ?? ''), 500),
                     'photo_url' => (string) ($row['photo_profile_url'] ?: ProfileModel::DEFAULT_PHOTO_URL),
-                    'skills' => $skills[$applicantId] ?? [],
-                    'social_links' => $links[$applicantId] ?? [],
+                    'skills' => array_slice($skills[$applicantId] ?? [], 0, 50),
+                    'social_links' => array_slice($links[$applicantId] ?? [], 0, 20),
                 ],
             ];
         }

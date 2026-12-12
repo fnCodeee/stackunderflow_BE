@@ -1,4 +1,56 @@
-.git
-.env
-.env.docker
-*.log
+# Deny-by-default: TIDAK ada yang masuk build context kecuali allowlist
+# di bawah. File baru di repo tidak akan diam-diam ikut ke image;
+# tambahkan ke sini secara sadar bila memang dibutuhkan runtime.
+*
+!public
+!public/**
+!config
+!config/**
+!controllers
+!controllers/**
+!models
+!models/**
+!services
+!services/**
+!middlewares
+!middlewares/**
+!utils
+!utils/**
+!constants
+!constants/**
+!routes
+!routes/**
+!mcp
+!mcp/**
+!scripts
+!scripts/cleanup_orphan_media.php
+!scripts/ai_moderator_worker.php
+!docker
+!docker/**
+
+# Penolakan eksplisit (menang atas allowlist di atas karena ditulis
+# terakhir): rahasia, backup, dump, dan artefak tidak boleh masuk image
+# walau suatu hari ada yang melonggarkan allowlist.
+**/.env
+**/.env.*
+**/*.sql
+**/*.sql.gz
+**/*.dump
+**/*.bak
+**/*.bak-*
+**/*.old
+**/*.orig
+**/*.log
+**/*.pem
+**/*.key
+**/*.p12
+**/*.pfx
+**/id_rsa*
+**/*binlog*
+**/.git
+**/.git/**
+**/node_modules
+**/vendor
+**/uploads
+**/tmp
+**/*.md

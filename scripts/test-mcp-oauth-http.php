@@ -83,6 +83,7 @@ $suffix = bin2hex(random_bytes(4));
 $userId = McpTokenService::newUuid();
 $username = 'mcp_oauth_http_' . $suffix;
 $clientId = null;
+$noScopeClientId = null;
 
 try {
     $pdo->prepare(
@@ -116,6 +117,35 @@ try {
     check('HTTP DCR register', $reg['status'] === 201 && !empty($reg['json']['client_id']), $reg['body']);
     $clientId = (string) $reg['json']['client_id'];
 
+    $regNoScope = http('POST', $base . '/oauth/register', ['Content-Type: application/json'], (string) json_encode([
+        'redirect_uris' => ['https://claude.ai/api/mcp/auth_callback'],
+        'client_name' => 'HTTP no scope ' . $suffix,
+        'grant_types' => ['authorization_code', 'refresh_token'],
+        'response_types' => ['code'],
+        'token_endpoint_auth_method' => 'none',
+    ]));
+    check('HTTP DCR tanpa scope default read-only', $regNoScope['status'] === 201
+        && ($regNoScope['json']['scope'] ?? '') === 'profile:read collab:read tasks:read', $regNoScope['body']);
+    $noScopeClientId = (string) ($regNoScope['json']['client_id'] ?? '');
+
+    $challengeNoScope = b64url(hash('sha256', b64url(random_bytes(32)), true));
+    $authNoScope = http('GET', $base . '/oauth/authorize?' . http_build_query([
+        'response_type' => 'code',
+        'client_id' => $clientId,
+        'redirect_uri' => 'https://claude.ai/api/mcp/auth_callback',
+        'state' => 'http-no-scope',
+        'code_challenge' => $challengeNoScope,
+        'code_challenge_method' => 'S256',
+        'resource' => $resource,
+    ]));
+    $noScopeQuery = [];
+    parse_str((string) parse_url((string) ($authNoScope['headers']['location'] ?? ''), PHP_URL_QUERY), $noScopeQuery);
+    $infoNoScope = http('GET', $base . '/api/oauth/authorize/'
+        . rawurlencode((string) ($noScopeQuery['request_id'] ?? '')), [$authHeader]);
+    check('HTTP authorize tanpa scope default read-only', $authNoScope['status'] === 302
+        && ($infoNoScope['json']['data']['scopes'] ?? []) === ['profile:read', 'collab:read', 'tasks:read'],
+        $infoNoScope['body']);
+
     $verifier = b64url(random_bytes(32));
     $challenge = b64url(hash('sha256', $verifier, true));
     $authorizeUrl = $base . '/oauth/authorize?' . http_build_query([
@@ -144,12 +174,19 @@ try {
         && ($info['json']['data']['client_name'] ?? '') === 'HTTP test ' . $suffix
         && ($info['json']['data']['redirect_host'] ?? '') === 'claude.ai', $info['body']);
 
-    $approve = http('POST', $base . '/api/oauth/authorize/' . rawurlencode($requestId) . '/approve',
+    // Approve tanpa scope eksplisit tidak boleh memberi semua scope.
+    $approveEmpty = http('POST', $base . '/api/oauth/authorize/' . rawurlencode($requestId) . '/approve',
         [$authHeader, 'Content-Type: application/json'], '{}');
+    check('HTTP approve tanpa scope ditolak 400 invalid_scope', $approveEmpty['status'] === 400
+        && ($approveEmpty['json']['code'] ?? '') === 'invalid_scope', $approveEmpty['body']);
+
+    $approve = http('POST', $base . '/api/oauth/authorize/' . rawurlencode($requestId) . '/approve',
+        [$authHeader, 'Content-Type: application/json'],
+        (string) json_encode(['scopes' => ['profile:read', 'collab:read', 'tasks:read', 'offline_access']]));
     $redirectUrl = (string) ($approve['json']['data']['redirect_url'] ?? '');
     $codeQuery = [];
     parse_str((string) parse_url($redirectUrl, PHP_URL_QUERY), $codeQuery);
-    check('HTTP approve memberi code', $approve['status'] === 200
+    check('HTTP approve subset eksplisit memberi code', $approve['status'] === 200
         && !empty($codeQuery['code'])
         && ($codeQuery['state'] ?? '') === 'http-state'
         && !empty($codeQuery['iss']), $approve['body']);
@@ -166,7 +203,8 @@ try {
         ]));
     check('HTTP token exchange form', $token['status'] === 200
         && str_starts_with((string) ($token['json']['access_token'] ?? ''), 'uf_oat_')
-        && !empty($token['json']['refresh_token']), $token['body']);
+        && !empty($token['json']['refresh_token'])
+        && ($token['json']['scope'] ?? '') === 'profile:read collab:read tasks:read offline_access', $token['body']);
     $access = (string) $token['json']['access_token'];
     $refresh = (string) $token['json']['refresh_token'];
 
@@ -223,6 +261,9 @@ try {
         $pdo->prepare('DELETE FROM users WHERE id = ?')->execute([$userId]);
         if ($clientId !== null) {
             $pdo->prepare('DELETE FROM mcp_oauth_clients WHERE client_id = ?')->execute([$clientId]);
+        }
+        if ($noScopeClientId !== null && $noScopeClientId !== '') {
+            $pdo->prepare('DELETE FROM mcp_oauth_clients WHERE client_id = ?')->execute([$noScopeClientId]);
         }
     } catch (Throwable $e) {
         echo 'cleanup gagal: ' . $e->getMessage() . PHP_EOL;

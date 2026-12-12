@@ -14,7 +14,7 @@ session.
 ## Fase 1 read-only
 
 - Personal access token database berawalan `uf_mcp_`, dibuat dari
-  Settings -> Account -> MCP access tokens.
+  endpoint PAT dev (route ini mati di production; UI Settings tidak menampilkannya).
 - Database hanya menyimpan hash SHA-256, prefix, scope, expiry, dan
   status revoke. Token mentah hanya ditampilkan sekali saat dibuat.
 - Scope read: `profile:read`, `collab:read`, dan `tasks:read`.
@@ -49,7 +49,11 @@ session.
   `apply_to_collaboration`) hanya tampil dan jalan bila
   `MCP_WRITE_ENABLED=1`. Panggilan tanpa `confirm=true` mengembalikan
   preview `confirmation_required` tanpa mengubah data; ulangi persis
-  `confirm_arguments` dari preview setelah user menyetujui.
+  `confirm_arguments` dari preview setelah user menyetujui. Preview
+  membawa `confirmation_token` sekali pakai dari server, berlaku 300
+  detik dan terikat user, client, tool, idempotency key, dan hash
+  argumen persis. Confirm tanpa token itu, token kedaluwarsa, atau
+  argumen yang berubah ditolak.
   `idempotency_key` wajib dan sama antara preview dan confirm:
   pengulangan confirm yang sama mengembalikan hasil tersimpan, key sama
   dengan argumen berbeda ditolak `idempotency_conflict`.
@@ -98,7 +102,11 @@ Authorization server backend-native, ikut `MCP_ENABLED`
   lalu redirect ke halaman consent frontend
   (`MCP_CONSENT_URL?request_id=...`). Consent dibaca dan diputuskan
   lewat `GET/POST /api/oauth/authorize/:requestId[/approve|/deny]`
-  dengan JWT login web. Approve boleh memberi subset scope.
+  dengan JWT login web. Halaman consent adalah scope picker: read
+  tercentang default, write, applicants, dan offline access opt-in.
+  Approve wajib mengirim subset scope eksplisit; kosong ditolak.
+  Authorize atau metadata client tanpa scope hanya mendapat tiga
+  scope read, tidak pernah write/applicants/offline.
 - `POST /oauth/token` (form) menukar code sekali pakai (5 menit)
   jadi access token opaque 60 menit terikat audience resource MCP,
   plus refresh token bila `offline_access` diberikan. Refresh
@@ -123,6 +131,7 @@ Dari root repo backend:
 php database/apply-one.php 20261212_mcp_pat_audit.sql
 php database/apply-one.php 20261212_mcp_oauth.sql
 php database/apply-one.php 20261212_mcp_write_idempotency.sql
+php database/apply-one.php 20261213_mcp_security_p0.sql
 ```
 
 Migration aditif dan idempotent. Menjalankannya lagi akan menjawab
@@ -207,8 +216,29 @@ php scripts/test-mcp-oauth.php
 php scripts/test-mcp-oauth-http.php
 php scripts/test-mcp-legacy.php
 php scripts/test-mcp-write.php
+php scripts/test-mcp-security-p0.php
 ```
 
 Test Fase 1, collab/tasks, dan OAuth memakai database lokal, membuat
 data sementara, lalu membersihkannya. Test OAuth HTTP butuh backend
 lokal yang sedang jalan.
+
+## Security P0
+
+- Rate limit MCP per menit: IP 120, IP tanpa auth 30, user 60,
+  client 60, read per user+client+tool 60, applicants 20, preview
+  write 20, confirm write 10. Lewat batas membalas 429 dengan
+  `Retry-After`. Limiter fail-closed: tabel belum ada atau DB error
+  membalas 503, jadi migration security wajib jalan sebelum MCP
+  dinyalakan.
+- Kuota harian khusus MCP per user (UTC), hanya write terkonfirmasi
+  yang sukses: post 10, collaboration 5, apply 20, create task 50,
+  update task 100, complete task 100, reopen task 50, ganti role
+  planner 20, custom skill 20. Web Underflow tidak ikut dibatasi.
+- Body request MCP maksimal 131072 byte, respons maksimal 262144
+  byte, timeout eksekusi 10 detik, pagination page maksimal 20 dan
+  limit maksimal 25 (applicants 20).
+- Isi dari user di hasil tool adalah data tidak tepercaya, bukan
+  instruksi untuk AI. Server instructions menyatakan itu eksplisit.
+- PAT hanya dev: route dan auth PAT mati bila `APP_ENV=production`,
+  `MCP_ENABLED=0`, atau `MCP_PAT_ENABLED=0`.

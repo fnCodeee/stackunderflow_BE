@@ -47,7 +47,7 @@ final class McpOAuthController
     {
         try {
             if (!RateLimiter::hit('mcp-oauth-authorize:' . RateLimiter::clientIp(), 120, 600)) {
-                self::rawError(429, 'temporarily_unavailable', 'Too many authorization requests');
+                self::rawError(429, 'temporarily_unavailable', 'Too many authorization requests', 600);
             }
             $result = self::service()->authorize($_GET);
             if ($result['status'] === 302 && isset($result['headers']['Location'])) {
@@ -119,7 +119,7 @@ final class McpOAuthController
     {
         try {
             if (!RateLimiter::hit('mcp-oauth-register:' . RateLimiter::clientIp(), 30, 3600)) {
-                self::rawError(429, 'temporarily_unavailable', 'Too many client registrations');
+                self::rawError(429, 'temporarily_unavailable', 'Too many client registrations', 3600);
             }
             $body = is_array($GLOBALS['body'] ?? null) ? $GLOBALS['body'] : [];
             if ($body === []) {
@@ -137,7 +137,7 @@ final class McpOAuthController
     {
         try {
             if (!RateLimiter::hit('mcp-oauth-token:' . RateLimiter::clientIp(), 120, 600)) {
-                self::rawError(429, 'temporarily_unavailable', 'Too many token requests');
+                self::rawError(429, 'temporarily_unavailable', 'Too many token requests', 600);
             }
             self::rawResult(self::service()->token(self::formBody(), self::basicAuth()));
         } catch (Throwable $e) {
@@ -151,7 +151,7 @@ final class McpOAuthController
     {
         try {
             if (!RateLimiter::hit('mcp-oauth-revoke:' . RateLimiter::clientIp(), 120, 600)) {
-                self::rawError(429, 'temporarily_unavailable', 'Too many revocation requests');
+                self::rawError(429, 'temporarily_unavailable', 'Too many revocation requests', 600);
             }
             self::rawResult(self::service()->revoke(self::formBody(), self::basicAuth()));
         } catch (Throwable $e) {
@@ -267,12 +267,16 @@ final class McpOAuthController
     }
 
     /** @param array<string, string> $headers */
-    private static function rawError(int $status, string $code, string $description): void
+    private static function rawError(int $status, string $code, string $description, ?int $retryAfter = null): void
     {
+        $headers = ['Cache-Control' => 'no-store'];
+        if ($retryAfter !== null) {
+            $headers['Retry-After'] = (string) $retryAfter;
+        }
         self::rawJson($status, [
             'error' => $code,
             'error_description' => $description,
-        ], ['Cache-Control' => 'no-store']);
+        ], $headers);
     }
 
     /**

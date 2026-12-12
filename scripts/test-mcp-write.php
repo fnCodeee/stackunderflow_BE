@@ -9,6 +9,12 @@ declare(strict_types=1);
  * Migration idempotency dijalankan dua kali untuk membuktikan idempotent.
  * AI moderator dimatikan di proses test supaya worker tidak spawn;
  * yang dicek adalah field moderation pada hasil, bukan verdict AI.
+ * Konfirmasi P0: helper callTool otomatis preview dulu untuk
+ * panggilan confirm=true tanpa confirmation_token, lalu mengulang
+ * confirm_arguments persis dari preview, sama seperti client AI.
+ * Penolakan domain pada preview dikembalikan apa adanya karena
+ * kode errornya sama dengan jalur confirm. Jalur mentah tanpa
+ * helper adalah rawCallTool, dipakai cek token secara eksplisit.
  *
  * Jalankan: php scripts/test-mcp-write.php
  */
@@ -93,7 +99,7 @@ function server(bool $write = true, bool $sensitive = true): McpServer
         'listMyTasks' => static fn (string $userId, array $args): array => PlannerService::listMyTasks($userId, $args),
         'listPlannerMembers' => static fn (string $userId, array $args): array => PlannerService::listMembers($userId, $args),
         'listSkills' => static fn (string $userId, array $args): array => McpWriteService::listSkills($userId, $args),
-        'writeTool' => static fn (string $userId, string $tool, array $args): array => McpWriteService::call($userId, $tool, $args),
+        'writeTool' => static fn (string $userId, string $tool, array $args, string $clientKey = 'unknown'): array => McpWriteService::call($userId, $tool, $args, $clientKey),
         'listApplicants' => static fn (string $userId, array $args): array => McpWriteService::listApplicants($userId, $args),
         'getApplicant' => static fn (string $userId, array $args): array => McpWriteService::getApplicant($userId, $args),
         'audit' => static function (array $entry): void {
@@ -102,12 +108,27 @@ function server(bool $write = true, bool $sensitive = true): McpServer
     ]);
 }
 
-function callTool(McpServer $srv, string $tool, array $args, string $bearer, bool $legacy = false): array
+function rawCallTool(McpServer $srv, string $tool, array $args, string $bearer, bool $legacy = false): array
 {
     return $srv->handle(
         mcpRequest('tools/call', ['name' => $tool, 'arguments' => $args === [] ? new stdClass() : $args], $legacy),
         mcpHeaders('tools/call', $tool, $bearer, $legacy)
     );
+}
+
+function callTool(McpServer $srv, string $tool, array $args, string $bearer, bool $legacy = false): array
+{
+    if (($args['confirm'] ?? false) === true && !isset($args['confirmation_token'])) {
+        $previewArgs = $args;
+        $previewArgs['confirm'] = false;
+        $preview = rawCallTool($srv, $tool, $previewArgs, $bearer, $legacy);
+        $confirmArguments = $preview['body']['result']['structuredContent']['confirm_arguments'] ?? null;
+        if (!is_array($confirmArguments)) {
+            return $preview;
+        }
+        return rawCallTool($srv, $tool, $confirmArguments, $bearer, $legacy);
+    }
+    return rawCallTool($srv, $tool, $args, $bearer, $legacy);
 }
 
 function structured(array $response): array
@@ -153,6 +174,14 @@ try {
     check('migration idempotency tanpa USE', !preg_match('/^\s*USE\s+/mi', $migrationSql));
     $pdo->exec($migrationSql);
     $pdo->exec($migrationSql);
+    $securitySql = (string) file_get_contents(BASE_PATH . '/database/migrations/20261213_mcp_security_p0.sql');
+    check('migration security P0 tanpa USE', !preg_match('/^\s*USE\s+/mi', $securitySql));
+    $pdo->exec($securitySql);
+    $pdo->exec($securitySql);
+    check('migration security P0 idempotent', (int) $pdo->query(
+        "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE()
+         AND TABLE_NAME IN ('mcp_rate_limits', 'mcp_daily_quotas', 'mcp_confirmation_tokens')"
+    )->fetchColumn() === 3);
     check('migration idempotency idempotent', (int) $pdo->query(
         "SELECT COUNT(*) FROM information_schema.TABLES WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = 'mcp_idempotency_keys'"
     )->fetchColumn() === 1);
@@ -331,7 +360,22 @@ try {
         && ($pv['status'] ?? '') === 'confirmation_required'
         && ($pv['confirm_arguments']['confirm'] ?? null) === true
         && ($pv['confirm_arguments']['idempotency_key'] ?? '') === $createArgs['idempotency_key']);
+    check('preview membawa confirmation_token sekali pakai 300 detik', is_string($pv['confirmation_token'] ?? null)
+        && preg_match('/^uf_confirm_[0-9a-f]{64}$/', (string) $pv['confirmation_token']) === 1
+        && ($pv['expires_in'] ?? null) === 300
+        && ($pv['confirm_arguments']['confirmation_token'] ?? '') === $pv['confirmation_token']);
     check('preview tidak mutasi', $countTasks() === $before);
+
+    $confirmNoToken = rawCallTool($srv, 'create_task', [...$createArgs, 'confirm' => true], $ownerRaw);
+    check('confirm tanpa confirmation_token ditolak', $confirmNoToken['httpStatus'] === 400
+        && errorCode($confirmNoToken) === 'invalid_params'
+        && $countTasks() === $before);
+    $confirmWrongArgs = rawCallTool($srv, 'create_task', [
+        ...$pv['confirm_arguments'], 'title' => 'judul lain',
+    ], $ownerRaw);
+    check('confirmation_token untuk argumen lain ditolak', $confirmWrongArgs['httpStatus'] === 403
+        && errorCode($confirmWrongArgs) === 'confirmation_invalid'
+        && $countTasks() === $before);
 
     $created = callTool($srv, 'create_task', [...$createArgs, 'confirm' => true], $ownerRaw);
     $task = structured($created)['task'] ?? [];
@@ -733,12 +777,13 @@ try {
     $applyPreview = callTool($srv, 'apply_to_collaboration', $applyArgs, $outsiderRaw);
     check('preview apply tidak mutasi', (structured($applyPreview)['status'] ?? '') === 'confirmation_required'
         && CollabCountApplications($pdo, $openId, $outsiderId) === 0);
-    $applied = callTool($srv, 'apply_to_collaboration', [...$applyArgs, 'confirm' => true], $outsiderRaw);
+    $applyConfirmArgs = structured($applyPreview)['confirm_arguments'] ?? [];
+    $applied = rawCallTool($srv, 'apply_to_collaboration', $applyConfirmArgs, $outsiderRaw);
     $application = structured($applied)['application'] ?? [];
     check('apply confirm pending, tidak auto-accept', $applied['httpStatus'] === 200
         && ($application['status'] ?? '') === 'pending'
         && ($application['collaboration_id'] ?? '') === $openId, json_encode(structured($applied)));
-    $applyReplay = callTool($srv, 'apply_to_collaboration', [...$applyArgs, 'confirm' => true], $outsiderRaw);
+    $applyReplay = rawCallTool($srv, 'apply_to_collaboration', $applyConfirmArgs, $outsiderRaw);
     check('apply replay sama', (structured($applyReplay)['application']['id'] ?? '') === ($application['id'] ?? 'x'));
     $applyAgain = callTool($srv, 'apply_to_collaboration', [
         'collaboration_id' => $openId, 'message' => 'again',
@@ -877,6 +922,8 @@ try {
     }
     $cleanup("DELETE FROM mcp_audit_logs WHERE user_id IN ($inUsers)", $userIds);
     $cleanup("DELETE FROM mcp_idempotency_keys WHERE user_id IN ($inUsers)", $userIds);
+    $cleanup("DELETE FROM mcp_confirmation_tokens WHERE user_id IN ($inUsers)", $userIds);
+    $cleanup("DELETE FROM mcp_daily_quotas WHERE user_id IN ($inUsers)", $userIds);
     $cleanup("DELETE FROM notifications WHERE user_id IN ($inUsers) OR actor_id IN ($inUsers)", [...$userIds, ...$userIds]);
     $cleanup(
         "DELETE m FROM dm_messages m JOIN dm_participants p ON p.conversation_id = m.conversation_id WHERE p.user_id IN ($inUsers)",

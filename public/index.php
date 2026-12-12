@@ -88,7 +88,24 @@ require_once BASE_PATH . '/config/database.php';
 // Untuk request tanpa body (GET, DELETE), $GLOBALS['body'] = [].
 //
 $GLOBALS['body'] = [];
-$rawInput = file_get_contents('php://input');
+$GLOBALS['raw_body_bytes'] = 0;
+$GLOBALS['body_too_large'] = false;
+// Endpoint MCP punya cap body 131072 byte (McpSecurityService).
+// Baca paling banyak cap+1 byte untuk path itu supaya body raksasa
+// tidak pernah dimuat penuh ke memori; McpController yang menjawab
+// 413-nya. Path lain tetap dibaca seperti sebelumnya.
+$requestPath = rtrim((string) parse_url((string) ($_SERVER['REQUEST_URI'] ?? '/'), PHP_URL_PATH), '/') ?: '/';
+if ($requestPath === '/mcp' || str_starts_with($requestPath, '/oauth/') || str_starts_with($requestPath, '/api/oauth/')) {
+    $rawInput = file_get_contents('php://input', false, null, 0, 131073);
+    $GLOBALS['raw_body_bytes'] = is_string($rawInput) ? strlen($rawInput) : 0;
+    $GLOBALS['body_too_large'] = $GLOBALS['raw_body_bytes'] > 131072;
+    if ($GLOBALS['body_too_large']) {
+        $rawInput = '';
+    }
+} else {
+    $rawInput = file_get_contents('php://input');
+    $GLOBALS['raw_body_bytes'] = is_string($rawInput) ? strlen($rawInput) : 0;
+}
 if (!empty($rawInput)) {
     $decoded = json_decode($rawInput, true);
     if (json_last_error() === JSON_ERROR_NONE && is_array($decoded)) {

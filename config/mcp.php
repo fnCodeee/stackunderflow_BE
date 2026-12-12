@@ -72,5 +72,11 @@ function mcpConfig(): array
         'resource_url' => $resourceUrl,
         'consent_url' => $consentUrl,
         'allowed_origins' => $allowedOrigins,
+        // Cap keamanan P0. Nilai persis ada di McpSecurityService;
+        // config ini yang dibaca controller untuk body dan timeout.
+        'max_body_bytes' => 131072,
+        'max_response_bytes' => 262144,
+        'timeout_seconds' => 10,
+        'confirmation_ttl_seconds' => 300,
     ];
 }

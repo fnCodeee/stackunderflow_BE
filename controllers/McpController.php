@@ -11,6 +11,7 @@ require_once BASE_PATH . '/services/CollaborationService.php';
 require_once BASE_PATH . '/services/PlannerService.php';
 require_once BASE_PATH . '/services/McpWriteService.php';
 require_once BASE_PATH . '/services/McpAuditService.php';
+require_once BASE_PATH . '/services/McpSecurityService.php';
 
 /**
  * Adapter HTTP tipis untuk McpServer.
@@ -22,6 +23,33 @@ final class McpController
     /** @param array<string, string> $params */
     public static function handle(array $params): void
     {
+        $config = mcpConfig();
+        // Batas eksekusi keras untuk satu request MCP. Deadline
+        // lunak di McpServer berhenti sebelum dispatch; ini jaring
+        // terakhir supaya handler yang macet tidak menggantung.
+        if (function_exists('set_time_limit')) {
+            set_time_limit((int) ($config['timeout_seconds'] ?? McpSecurityService::TIMEOUT_SECONDS));
+        }
+        $maxBody = (int) ($config['max_body_bytes'] ?? McpSecurityService::MAX_BODY_BYTES);
+        $declared = $_SERVER['CONTENT_LENGTH'] ?? null;
+        $rawBytes = $GLOBALS['raw_body_bytes'] ?? null;
+        if (!empty($GLOBALS['body_too_large'])
+            || (is_numeric($declared) && (int) $declared > $maxBody)
+            || (is_numeric($rawBytes) && (int) $rawBytes > $maxBody)) {
+            self::respond([
+                'httpStatus' => 413,
+                'headers' => ['Content-Type' => 'application/json; charset=utf-8', 'Cache-Control' => 'no-store'],
+                'body' => [
+                    'jsonrpc' => '2.0',
+                    'id' => null,
+                    'error' => [
+                        'code' => -32600,
+                        'message' => 'MCP request body is too large',
+                        'data' => ['code' => 'request_too_large'],
+                    ],
+                ],
+            ]);
+        }
         $body = is_array($GLOBALS['body'] ?? null) ? $GLOBALS['body'] : [];
         self::respond(self::server()->handle($body, self::headers()));
     }
@@ -52,7 +80,8 @@ final class McpController
             'listMyTasks' => static fn (string $userId, array $args): array => PlannerService::listMyTasks($userId, $args),
             'listPlannerMembers' => static fn (string $userId, array $args): array => PlannerService::listMembers($userId, $args),
             'listSkills' => static fn (string $userId, array $args): array => McpWriteService::listSkills($userId, $args),
-            'writeTool' => static fn (string $userId, string $tool, array $args): array => McpWriteService::call($userId, $tool, $args),
+            'writeTool' => static fn (string $userId, string $tool, array $args, string $clientKey = 'unknown'): array => McpWriteService::call($userId, $tool, $args, $clientKey),
+            'rateLimit' => static fn (array $buckets): ?int => McpSecurityService::hitRateLimits($buckets),
             'listApplicants' => static fn (string $userId, array $args): array => McpWriteService::listApplicants($userId, $args),
             'getApplicant' => static fn (string $userId, array $args): array => McpWriteService::getApplicant($userId, $args),
             'audit' => static function (array $entry): void {
@@ -88,6 +117,11 @@ final class McpController
         }
         if (isset($_SERVER['CONTENT_TYPE']) && is_string($_SERVER['CONTENT_TYPE'])) {
             $headers['content-type'] = $_SERVER['CONTENT_TYPE'];
+        }
+        if (isset($_SERVER['CONTENT_LENGTH']) && is_numeric($_SERVER['CONTENT_LENGTH'])) {
+            $headers['content-length'] = (string) $_SERVER['CONTENT_LENGTH'];
+        } elseif (isset($GLOBALS['raw_body_bytes']) && is_numeric($GLOBALS['raw_body_bytes'])) {
+            $headers['content-length'] = (string) $GLOBALS['raw_body_bytes'];
         }
         // IP langsung untuk audit hash. Header ini dibuat server sendiri,
         // bukan dipercaya dari client.

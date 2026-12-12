@@ -168,6 +168,17 @@ try {
     $clientId = (string) $reg['body']['client_id'];
     $createdClientIds[] = $clientId;
 
+    // DCR tanpa scope: terdaftar read-only saja, bukan semua scope.
+    $regNoScope = $oauth->registerClient([
+        'redirect_uris' => ['https://app.example.com/callback'],
+        'client_name' => 'No scope ' . $suffix,
+        'token_endpoint_auth_method' => 'none',
+    ]);
+    check('DCR tanpa scope default read-only', $regNoScope['status'] === 201
+        && ($regNoScope['body']['scope'] ?? '') === 'profile:read collab:read tasks:read');
+    $noScopeClientId = (string) ($regNoScope['body']['client_id'] ?? '');
+    $createdClientIds[] = $noScopeClientId;
+
     [, $challenge] = pkcePair();
     $baseParams = [
         'response_type' => 'code',
@@ -205,11 +216,17 @@ try {
     [, $q] = locationQuery($res);
     check('response_type selain code ditolak', ($q['error'] ?? '') === 'unsupported_response_type');
 
+    // Approve wajib menyebut scope secara eksplisit. Default helper ini
+    // menyetujui semua scope yang diminta di params, seperti user yang
+    // mencentang semuanya; kasus least-privilege menguji subsetnya.
     $flowCode = static function (array $params, ?array $approveScopes = null) use ($oauth, $userId): array {
         $auth = $oauth->authorize($params);
         [, $query] = locationQuery($auth);
         $requestId = (string) ($query['request_id'] ?? '');
         $info = $oauth->consentInfo($requestId, $userId);
+        $approveScopes ??= array_values(array_filter(
+            explode(' ', (string) ($params['scope'] ?? ''))
+        ));
         $approve = $oauth->approve($requestId, $userId, $approveScopes);
         $redirect = (string) ($approve['body']['redirect_url'] ?? '');
         $codeQuery = [];
@@ -399,6 +416,104 @@ try {
         ->execute([date('Y-m-d H:i:s', time() - 60), hash('sha256', (string) $q6['request_id'])]);
     check('consent request kedaluwarsa ditolak', $oauth->consentInfo((string) $q6['request_id'], $userId)['status'] === 410);
 
+    // Least-privilege: authorize tanpa scope hanya meminta tiga scope
+    // read, walau client terdaftar untuk semua scope.
+    $noScopeParams = $baseParams;
+    unset($noScopeParams['scope']);
+    [, $challengeLp] = pkcePair();
+    $authLp = $oauth->authorize(array_merge($noScopeParams, ['code_challenge' => $challengeLp]));
+    [, $qLp] = locationQuery($authLp);
+    $infoLp = $oauth->consentInfo((string) ($qLp['request_id'] ?? ''), $userId);
+    check('authorize tanpa scope default read-only', $authLp['status'] === 302
+        && ($infoLp['body']['scopes'] ?? []) === ['profile:read', 'collab:read', 'tasks:read']);
+
+    // Client yang hanya terdaftar sebagian: default adalah irisan
+    // scope read dengan scope terdaftarnya.
+    $regPartial = $oauth->registerClient([
+        'redirect_uris' => ['https://app.example.com/callback'],
+        'client_name' => 'Partial ' . $suffix,
+        'token_endpoint_auth_method' => 'none',
+        'scope' => 'collab:read tasks:write offline_access',
+    ]);
+    $partialClientId = (string) ($regPartial['body']['client_id'] ?? '');
+    $createdClientIds[] = $partialClientId;
+    [, $challengePartial] = pkcePair();
+    $authPartial = $oauth->authorize(array_merge($noScopeParams, [
+        'client_id' => $partialClientId,
+        'redirect_uri' => 'https://app.example.com/callback',
+        'code_challenge' => $challengePartial,
+    ]));
+    [, $qPartial] = locationQuery($authPartial);
+    $infoPartial = $oauth->consentInfo((string) ($qPartial['request_id'] ?? ''), $userId);
+    check('authorize tanpa scope memakai irisan scope terdaftar', $authPartial['status'] === 302
+        && ($infoPartial['body']['scopes'] ?? []) === ['collab:read']);
+
+    // Client tanpa scope read sama sekali: authorize tanpa scope
+    // tidak boleh diam-diam memberi write/offline.
+    $regWriteOnly = $oauth->registerClient([
+        'redirect_uris' => ['https://app.example.com/callback'],
+        'client_name' => 'Write only ' . $suffix,
+        'token_endpoint_auth_method' => 'none',
+        'scope' => 'tasks:write offline_access',
+    ]);
+    $writeOnlyClientId = (string) ($regWriteOnly['body']['client_id'] ?? '');
+    $createdClientIds[] = $writeOnlyClientId;
+    [, $challengeWriteOnly] = pkcePair();
+    $authWriteOnly = $oauth->authorize(array_merge($noScopeParams, [
+        'client_id' => $writeOnlyClientId,
+        'redirect_uri' => 'https://app.example.com/callback',
+        'code_challenge' => $challengeWriteOnly,
+    ]));
+    [, $qWriteOnly] = locationQuery($authWriteOnly);
+    check('authorize tanpa scope tanpa irisan read ditolak invalid_scope',
+        ($qWriteOnly['error'] ?? '') === 'invalid_scope');
+
+    // Client DCR tanpa scope tidak bisa meminta write secara eksplisit.
+    [, $challengeNoScopeWrite] = pkcePair();
+    $authNoScopeWrite = $oauth->authorize(array_merge($baseParams, [
+        'client_id' => $noScopeClientId,
+        'redirect_uri' => 'https://app.example.com/callback',
+        'scope' => 'profile:read tasks:write',
+        'code_challenge' => $challengeNoScopeWrite,
+    ]));
+    [, $qNoScopeWrite] = locationQuery($authNoScopeWrite);
+    check('client default read-only tidak bisa minta write',
+        ($qNoScopeWrite['error'] ?? '') === 'invalid_scope');
+
+    // Approve tanpa scope eksplisit tidak memberi apa pun dan request
+    // tetap pending sampai user memilih subset yang sah.
+    [, $challengeApprove] = pkcePair();
+    $authApprove = $oauth->authorize(array_merge($baseParams, ['code_challenge' => $challengeApprove]));
+    [, $qApprove] = locationQuery($authApprove);
+    $approveRequestId = (string) ($qApprove['request_id'] ?? '');
+    foreach ([null, [], '', '   '] as $emptyScopes) {
+        $res = $oauth->approve($approveRequestId, $userId, $emptyScopes);
+        check('approve tanpa scope eksplisit ditolak 400 invalid_scope',
+            $res['status'] === 400 && ($res['body']['error'] ?? '') === 'invalid_scope');
+    }
+    $res = $oauth->approve($approveRequestId, $userId, ['profile:read', 'admin:write']);
+    check('approve scope asing ditolak 400 invalid_scope', $res['status'] === 400
+        && ($res['body']['error'] ?? '') === 'invalid_scope');
+    $res = $oauth->approve($approveRequestId, $userId, ['profile:read']);
+    check('approve subset eksplisit setelah penolakan tetap bisa', $res['status'] === 200
+        && ($res['body']['scopes'] ?? []) === ['profile:read']);
+
+    [, $challengeSuperset] = pkcePair();
+    $authSuperset = $oauth->authorize(array_merge($baseParams, [
+        'scope' => 'profile:read',
+        'code_challenge' => $challengeSuperset,
+    ]));
+    [, $qSuperset] = locationQuery($authSuperset);
+    $res = $oauth->approve((string) ($qSuperset['request_id'] ?? ''), $userId, ['profile:read', 'tasks:write']);
+    check('approve melebihi scope diminta ditolak 400 invalid_scope', $res['status'] === 400
+        && ($res['body']['error'] ?? '') === 'invalid_scope');
+
+    check('consent menyempit mencabut token lama', $oauth->authenticateAccessToken($access4) === null);
+    [$verifierRevoke, $challengeRevoke] = pkcePair();
+    [, , , $codeQueryRevoke] = $flowCode(array_merge($baseParams, ['code_challenge' => $challengeRevoke]), ['profile:read', 'offline_access']);
+    $tokRevoke = $oauth->token(array_merge($tokenForm, ['code' => (string) $codeQueryRevoke['code'], 'code_verifier' => $verifierRevoke]), null);
+    $access4 = (string) $tokRevoke['body']['access_token'];
+    $refresh4 = (string) $tokRevoke['body']['refresh_token'];
     $res = $oauth->revoke(['token' => 'uf_ort_tidakada', 'client_id' => $clientId], null);
     check('revoke token tidak dikenal tetap 200', $res['status'] === 200);
     $oauth->revoke(['token' => $refresh4, 'client_id' => 'client-lain'], null);
@@ -514,11 +629,13 @@ try {
         },
     ]);
     [, $challenge9] = pkcePair();
+    // Dokumen CIMD di atas tidak menyebut scope, jadi client ini
+    // terdaftar read-only saja.
     $cimdParams = [
         'response_type' => 'code',
         'client_id' => $cimdId,
         'redirect_uri' => 'http://localhost:54321/callback',
-        'scope' => $allScopes,
+        'scope' => 'profile:read collab:read tasks:read',
         'state' => 'cimd-state',
         'code_challenge' => $challenge9,
         'code_challenge_method' => 'S256',
@@ -532,10 +649,61 @@ try {
         'redirect_uri' => 'http://127.0.0.1:1234/callback',
     ]));
     check('CIMD cache dipakai, fetch tidak diulang', $res['status'] === 302 && $fetchCalls === 1);
+    // Cache read-only tidak boleh memicu fetch ulang hanya karena
+    // scope-nya bukan semua scope server, dan write tetap ditolak.
+    [, $challengeCimdWrite] = pkcePair();
+    $res = $cimdOauth->authorize(array_merge($cimdParams, [
+        'scope' => 'profile:read tasks:write offline_access',
+        'code_challenge' => $challengeCimdWrite,
+    ]));
+    [, $qCimdWrite] = locationQuery($res);
+    check('CIMD tanpa scope metadata tidak bisa minta write', $fetchCalls === 1
+        && ($qCimdWrite['error'] ?? '') === 'invalid_scope');
+    $cimdNoScopeParams = $cimdParams;
+    unset($cimdNoScopeParams['scope']);
+    [, $challengeCimdDefault] = pkcePair();
+    $res = $cimdOauth->authorize(array_merge($cimdNoScopeParams, [
+        'code_challenge' => $challengeCimdDefault,
+    ]));
+    [, $qCimdDefault] = locationQuery($res);
+    $infoCimdDefault = $cimdOauth->consentInfo((string) ($qCimdDefault['request_id'] ?? ''), $userId);
+    check('CIMD authorize tanpa scope default read-only', $res['status'] === 302
+        && $fetchCalls === 1
+        && ($infoCimdDefault['body']['scopes'] ?? []) === ['profile:read', 'collab:read', 'tasks:read']);
     $res = $cimdOauth->authorize(array_merge($cimdParams, [
         'redirect_uri' => 'http://localhost:54321/other',
     ]));
     check('CIMD loopback path lain ditolak', $res['status'] === 400);
+
+    // Scope eksplisit di dokumen CIMD tetap dihormati, termasuk write.
+    $cimdExplicitHost = 'client-' . $suffix . 'j.example.com';
+    $cimdExplicitId = 'https://' . $cimdExplicitHost . '/oauth/client-metadata';
+    $createdClientIds[] = $cimdExplicitId;
+    $cimdExplicitDoc = array_merge($cimdDoc, [
+        'client_id' => $cimdExplicitId,
+        'scope' => 'profile:read tasks:write offline_access',
+    ]);
+    $cimdExplicitOauth = new McpOAuthService($config, [
+        'cimdResolver' => static fn (string $host): array => ['93.184.216.34'],
+        'cimdFetcher' => static fn (string $url, array $ips): array => [
+            'status' => 200,
+            'body' => (string) json_encode($cimdExplicitDoc),
+            'headers' => [],
+        ],
+    ]);
+    [, $challengeCimdExplicit] = pkcePair();
+    $res = $cimdExplicitOauth->authorize(array_merge($cimdParams, [
+        'client_id' => $cimdExplicitId,
+        'scope' => 'tasks:write offline_access',
+        'code_challenge' => $challengeCimdExplicit,
+    ]));
+    [, $qCimdExplicit] = locationQuery($res);
+    $infoCimdExplicit = $cimdExplicitOauth->consentInfo(
+        (string) ($qCimdExplicit['request_id'] ?? ''),
+        $userId
+    );
+    check('CIMD scope eksplisit write diterima', $res['status'] === 302
+        && ($infoCimdExplicit['body']['scopes'] ?? []) === ['tasks:write', 'offline_access']);
 
     $mkCimd = static function (array $doc, array $ips = ['93.184.216.34'], int $status = 200, ?string $body = null) use ($config): McpOAuthService {
         return new McpOAuthService($config, [

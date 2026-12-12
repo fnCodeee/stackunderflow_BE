@@ -14,7 +14,10 @@ declare(strict_types=1);
  * Credential mentah tidak pernah disimpan: code, token, client secret,
  * dan request_id consent hanya disimpan sebagai hash SHA-256.
  * Scope read, write, applicants sensitif, plus offline_access.
- * Token lama tidak otomatis mendapat scope baru; user harus
+ * Least-privilege: metadata client atau authorize tanpa scope hanya
+ * mendapat tiga scope read; write, applicants, dan offline_access
+ * harus diminta client secara eksplisit lalu dicentang user di
+ * consent. Token lama tidak otomatis mendapat scope baru; user harus
  * reconnect dan menyetujui consent baru.
  *
  * Seam publiknya method per endpoint yang mengembalikan
@@ -33,6 +36,16 @@ final class McpOAuthService
         'tasks:write', 'collab:write', 'posts:write',
         'applications:write', 'applicants:read',
         'offline_access',
+    ];
+
+    /**
+     * Scope default least-privilege: hanya tiga scope read ini yang
+     * diberikan bila metadata client (DCR/CIMD) atau request authorize
+     * tidak menyebut scope. Write, applicants:read, dan offline_access
+     * tidak pernah jadi default.
+     */
+    public const DEFAULT_SCOPES = [
+        'profile:read', 'collab:read', 'tasks:read',
     ];
 
     /**
@@ -268,11 +281,20 @@ final class McpOAuthService
         }
         $scopeParam = trim((string) ($params['scope'] ?? ''));
         if ($scopeParam === '') {
-            $scopes = $client['scopes'];
+            // Tanpa scope: hanya scope read default yang juga
+            // terdaftar untuk client ini. Client yang tidak punya
+            // satu pun scope read harus menyebut scope-nya sendiri.
+            $scopes = array_values(array_intersect(
+                self::DEFAULT_SCOPES,
+                $client['scopes']
+            ));
+            if ($scopes === []) {
+                return $fail('invalid_scope', 'scope is required for this client');
+            }
         } else {
             [$scopes, $scopeError] = self::parseScopes($scopeParam);
-            if ($scopes === null) {
-                return $fail('invalid_scope', $scopeError);
+            if ($scopes === null || $scopes === []) {
+                return $fail('invalid_scope', $scopeError ?: 'scope is invalid');
             }
             if (array_diff($scopes, $client['scopes']) !== []) {
                 return $fail('invalid_scope', 'Scope is not registered for this client');
@@ -358,8 +380,10 @@ final class McpOAuthService
     }
 
     /**
-     * Setujui consent. $scopesInput opsional: subset dari scope yang
-     * diminta; kosong berarti semua scope yang diminta diberikan.
+     * Setujui consent. $scopesInput wajib: subset non-kosong dari scope
+     * yang diminta, persis yang dicentang user di halaman consent.
+     * Hilang/kosong tidak pernah berarti semua scope; request tetap
+     * pending supaya user masih bisa memilih atau menolak.
      *
      * @param array<int, string>|string|null $scopesInput
      * @return array{status: int, headers: array<string, string>, body: array<string, mixed>}
@@ -376,14 +400,18 @@ final class McpOAuthService
         if (!$this->userIsActive($userId)) {
             return $this->error(403, 'access_denied', 'Account is not active');
         }
-        $granted = $request['scopes'];
-        if ($scopesInput !== null && $scopesInput !== [] && $scopesInput !== '') {
-            [$parsed, $scopeError] = self::parseScopes($scopesInput);
-            if ($parsed === null || $parsed === []
-                || array_diff($parsed, $request['scopes']) !== []) {
-                return $this->error(400, 'invalid_scope', $scopeError ?: 'Approved scopes must be a subset of requested scopes');
-            }
-            $granted = $parsed;
+        if ($scopesInput === null || $scopesInput === []
+            || (is_string($scopesInput) && trim($scopesInput) === '')
+            || (is_array($scopesInput) && array_filter(
+                $scopesInput,
+                static fn ($scope): bool => !is_string($scope) || trim($scope) === ''
+            ) !== [])) {
+            return $this->error(400, 'invalid_scope', 'Select at least one permission to approve');
+        }
+        [$granted, $scopeError] = self::parseScopes($scopesInput);
+        if ($granted === null || $granted === []
+            || array_diff($granted, $request['scopes']) !== []) {
+            return $this->error(400, 'invalid_scope', $scopeError ?: 'Approved scopes must be a subset of requested scopes');
         }
 
         $pdo = getDB();
@@ -839,15 +867,14 @@ final class McpOAuthService
 
         $existing = $this->clientByClientId($clientId);
         if ($existing !== null && !empty($existing['metadata_expires_at'])
-            && strtotime((string) $existing['metadata_expires_at']) > time()
-            && array_diff(self::SCOPES, $existing['scopes']) === []) {
+            && strtotime((string) $existing['metadata_expires_at']) > time()) {
             return [$existing, null];
         }
-        // Cache yang scope-nya belum memuat scope server terbaru
-        // (mis. setelah scope write ditambah) di-fetch ulang sekali,
-        // supaya client CIMD lama bisa reconnect dengan scope baru
-        // tanpa menunggu cache kedaluwarsa. Fetch gagal tetap memakai
-        // cache lama lewat cimdFetchFailure.
+        // Cache yang belum kedaluwarsa dipakai apa adanya, termasuk
+        // cache read-only: scope yang lebih sempit dari semua scope
+        // server bukan alasan fetch ulang. Dokumen yang berubah
+        // terbaca setelah cache kedaluwarsa. Fetch gagal tetap
+        // memakai cache lama lewat cimdFetchFailure.
 
         $resolver = $this->deps['cimdResolver'] ?? null;
         $ips = is_callable($resolver)
@@ -1265,8 +1292,12 @@ final class McpOAuthService
         }
 
         $scopeInput = $input['scope'] ?? null;
-        if ($scopeInput === null || $scopeInput === '') {
-            $scopes = self::SCOPES;
+        if ($scopeInput === null
+            || (is_string($scopeInput) && trim($scopeInput) === '')) {
+            // Metadata tanpa scope terdaftar read-only saja. Client
+            // yang butuh write/applicants/offline harus menyebutnya
+            // di metadata, dan user tetap mencentangnya di consent.
+            $scopes = self::DEFAULT_SCOPES;
         } elseif (is_string($scopeInput)) {
             [$scopes, $scopeError] = self::parseScopes($scopeInput);
             if ($scopes === null || $scopes === []) {
@@ -1459,12 +1490,14 @@ final class McpOAuthService
     private function upsertConsent(string $userId, string $clientPk, array $scopes, string $resource): string
     {
         $stmt = getDB()->prepare(
-            'SELECT id FROM mcp_oauth_consents
+            'SELECT id, scopes FROM mcp_oauth_consents
              WHERE user_id = ? AND client_pk = ? AND resource = ? AND revoked_at IS NULL
              ORDER BY updated_at DESC LIMIT 1'
         );
         $stmt->execute([$userId, $clientPk, $resource]);
-        $existingId = $stmt->fetchColumn();
+        $existing = $stmt->fetch(PDO::FETCH_ASSOC);
+        $existingId = is_array($existing) ? ($existing['id'] ?? null) : null;
+        $existingScopes = is_array($existing) ? self::decodeScopes((string) ($existing['scopes'] ?? '[]')) : [];
         $now = self::dbDate(time());
         if (is_string($existingId) && $existingId !== '') {
             getDB()->prepare(
@@ -1477,6 +1510,13 @@ final class McpOAuthService
                 $now,
                 $existingId,
             ]);
+            // Consent baru menggantikan yang lama: token lama tidak
+            // boleh mempertahankan scope yang tidak dipilih lagi.
+            if (array_diff($existingScopes, $scopes) !== []) {
+                getDB()->prepare(
+                    'UPDATE mcp_oauth_tokens SET revoked_at = COALESCE(revoked_at, ?) WHERE consent_id = ?'
+                )->execute([$now, $existingId]);
+            }
             return $existingId;
         }
         $id = McpTokenService::newUuid();

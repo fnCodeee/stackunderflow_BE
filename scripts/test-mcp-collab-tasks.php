@@ -330,7 +330,7 @@ try {
     check('list my member hanya joined accepted, pending tidak masuk', itemIds($myMember) === [$collabPrivate]
         && ($myItems[0]['my_role'] ?? null) === 'member'
         && ($myItems[0]['work_status'] ?? null) === 'pending');
-    $myOwner = callTool($srv, 'list_my_collaborations', ['limit' => 50], $ownerRaw);
+    $myOwner = callTool($srv, 'list_my_collaborations', ['limit' => 25], $ownerRaw);
     $ownerRoles = [];
     foreach (structured($myOwner)['items'] ?? [] as $item) {
         $ownerRoles[$item['id']] = $item['my_role'] ?? null;

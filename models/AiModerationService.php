@@ -120,6 +120,18 @@ class AiModerationService
     {
         try {
             $php = PHP_BINARY !== '' ? PHP_BINARY : 'php';
+            // Di bawah php-fpm, PHP_BINARY menunjuk binary fpm yang
+            // tidak bisa menjalankan script CLI. Pakai php CLI di
+            // folder yang sama (image Docker: /usr/local/bin/php).
+            if (str_contains(strtolower(basename($php)), 'php-fpm')) {
+                $candidate = dirname($php) . DIRECTORY_SEPARATOR . 'php'
+                    . (PHP_OS_FAMILY === 'Windows' ? '.exe' : '');
+                if (is_executable($candidate)) {
+                    $php = $candidate;
+                } elseif (is_executable('/usr/local/bin/php')) {
+                    $php = '/usr/local/bin/php';
+                }
+            }
             $script = dirname(__DIR__) . '/scripts/ai_moderator_worker.php';
             if (PHP_OS_FAMILY === 'Windows') {
                 $handle = popen('start /B "" "' . $php . '" "' . $script . '" > NUL 2>&1', 'r');

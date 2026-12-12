@@ -2,7 +2,9 @@
 
 declare(strict_types=1);
 
+require_once BASE_PATH . '/config/mcp.php';
 require_once BASE_PATH . '/services/McpTokenService.php';
+require_once BASE_PATH . '/services/McpSecurityService.php';
 require_once BASE_PATH . '/utils/RateLimiter.php';
 require_once BASE_PATH . '/utils/Response.php';
 
@@ -13,12 +15,18 @@ require_once BASE_PATH . '/utils/Response.php';
  * Semua endpoint wajib JWT login web lewat AuthMiddleware. Token mentah
  * hanya dikembalikan sekali pada respons create. List dan revoke hanya
  * menyentuh metadata token milik user yang login.
+ *
+ * Route ini hanya hidup saat MCP_ENABLED=1, MCP_PAT_ENABLED=1, dan
+ * APP_ENV bukan production. Di luar itu jawabannya 404, seolah route
+ * tidak ada, jadi PAT tidak bisa dibuat/dilihat/dicabut di production
+ * walaupun flag-nya terlanjur menyala.
  */
 final class McpTokenController
 {
     /** POST /api/settings/mcp-tokens */
     public static function create(array $params = []): void
     {
+        self::gate();
         try {
             $userId = self::userId();
             $body = is_array($GLOBALS['body'] ?? null) ? $GLOBALS['body'] : [];
@@ -52,6 +60,7 @@ final class McpTokenController
             }
 
             if (!RateLimiter::hit('mcp-token-create:' . $userId, 10, 3600)) {
+                header('Retry-After: 3600');
                 Response::json(null, 429, 'Terlalu banyak token dibuat. Coba lagi nanti.', false, null, 'rate_limited');
             }
 
@@ -68,6 +77,7 @@ final class McpTokenController
     /** GET /api/settings/mcp-tokens */
     public static function list(array $params = []): void
     {
+        self::gate();
         try {
             Response::json(McpTokenService::listForUser(self::userId()), 200, 'Berhasil mengambil token MCP.', true);
         } catch (Throwable $e) {
@@ -79,6 +89,7 @@ final class McpTokenController
     /** DELETE /api/settings/mcp-tokens/:id */
     public static function revoke(array $params = []): void
     {
+        self::gate();
         try {
             $userId = self::userId();
             $tokenId = trim((string) ($params['id'] ?? ''));
@@ -94,6 +105,13 @@ final class McpTokenController
         } catch (Throwable $e) {
             error_log('[MCP TOKEN REVOKE] ' . $e->getMessage());
             Response::json(null, 500, 'Token MCP gagal dicabut.', false, null, 'server_error');
+        }
+    }
+
+    private static function gate(): void
+    {
+        if (!McpSecurityService::patRoutesAllowed(mcpConfig())) {
+            Response::json(null, 404, 'Not found.', false, null, 'not_found');
         }
     }
 
