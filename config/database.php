@@ -28,6 +28,20 @@
 declare(strict_types=1);
 
 /**
+ * Atribut PDO untuk init command MySQL.
+ *
+ * PHP 8.5 memindahkan konstanta ini ke Pdo\Mysql dan menandai
+ * PDO::MYSQL_ATTR_INIT_COMMAND sebagai deprecated. Production masih
+ * PHP 8.2, jadi pilih konstanta yang tersedia di runtime saat ini.
+ */
+function mysqlInitCommandAttribute(): int
+{
+    return defined('Pdo\\Mysql::ATTR_INIT_COMMAND')
+        ? \Pdo\Mysql::ATTR_INIT_COMMAND
+        : PDO::MYSQL_ATTR_INIT_COMMAND;
+}
+
+/**
  * Membuat dan mengembalikan koneksi PDO ke database MySQL.
  *
  * Koneksi dibuat sekali dan di-cache di static variable
@@ -68,7 +82,7 @@ function getDB(): PDO
         PDO::ATTR_EMULATE_PREPARES   => false,
 
         // Charset koneksi — pastikan konsisten dengan charset database (utf8mb4)
-        PDO::MYSQL_ATTR_INIT_COMMAND => "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci",
+        mysqlInitCommandAttribute() => "SET NAMES utf8mb4 COLLATE utf8mb4_unicode_ci",
     ];
 
     try {
