@@ -618,7 +618,6 @@ class AiModerationService
         ]);
         $bytes = curl_exec($ch);
         $code = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-        curl_close($ch);
         if ($bytes === false || $code !== 200 || $bytes === '') {
             return null;
         }

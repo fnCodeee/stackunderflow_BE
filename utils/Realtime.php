@@ -69,7 +69,6 @@ class Realtime
                 CURLOPT_TIMEOUT_MS => 500,
             ]);
             curl_exec($ch);
-            curl_close($ch);
         } catch (Throwable) {
             // Best-effort: publish gagal = polling yang meng-cover.
         }

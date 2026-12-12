@@ -85,7 +85,6 @@ function httpJson(string $method, string $url, ?string $token, array $body = [])
     ]);
     $raw = curl_exec($ch);
     $status = (int) curl_getinfo($ch, CURLINFO_HTTP_CODE);
-    curl_close($ch);
     $decoded = is_string($raw) ? json_decode($raw, true) : null;
     return ['status' => $status, 'body' => is_array($decoded) ? $decoded : null, 'raw' => $raw];
 }

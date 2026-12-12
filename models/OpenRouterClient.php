@@ -129,7 +129,6 @@ class OpenRouterClient
         $errno = curl_errno($ch);
         $error = curl_error($ch);
         $code = (int) curl_getinfo($ch, CURLINFO_RESPONSE_CODE);
-        curl_close($ch);
         $latencyMs = (int) round((microtime(true) - $started) * 1000);
 
         if ($body === false || $errno !== 0) {

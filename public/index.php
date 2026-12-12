@@ -12,6 +12,8 @@
  *
  *   Request
  *     ↓
+ *   [0] guard error HTTP          → warning masuk log, bukan body JSON
+ *     ↓
  *   [1] define BASE_PATH          → root folder `backend-php/`
  *     ↓
  *   [2] load config/env.php       → baca .env, isi $_ENV
@@ -39,6 +41,14 @@
  */
 
 declare(strict_types=1);
+
+// ── [0] Guard error HTTP ──────────────────────────────────────────────────────
+// Warning, notice, dan deprecation PHP harus masuk log server, bukan body
+// respons. Body API selalu JSON; satu baris HTML saja cukup untuk membuat
+// JSON.parse di frontend gagal. Guard ini hanya dipasang entrypoint HTTP,
+// script CLI dan test tetap menampilkan error seperti biasa.
+require_once dirname(__DIR__) . '/config/http_errors.php';
+configureHttpErrorHandling();
 
 // ── [1] Konstanta Base Path ───────────────────────────────────────────────────
 // BASE_PATH menunjuk ke folder root backend-php/ (satu level di atas public/)

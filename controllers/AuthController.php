@@ -205,7 +205,6 @@ class AuthController
             ]);
             $rawInfo = curl_exec($ch);
             $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
-            curl_close($ch);
             if ($rawInfo === false || $httpCode !== 200) {
                 Response::json(null, 401, 'Google ID token tidak valid!', false);
             }

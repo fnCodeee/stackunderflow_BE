@@ -158,7 +158,6 @@ class UploadController
             $raw = curl_exec($ch);
             $httpCode = (int)curl_getinfo($ch, CURLINFO_HTTP_CODE);
             $curlError = curl_error($ch);
-            curl_close($ch);
 
             if ($raw === false) {
                 Response::json(null, 502, 'Gagal mengunggah gambar: ' . $curlError, false);
