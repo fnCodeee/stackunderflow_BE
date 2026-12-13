@@ -9,12 +9,12 @@
 #
 # Base image dipin digest (bukan tag melayang) supaya build selalu
 # menghasilkan isi yang sama. Digest di bawah adalah manifest
-# linux/amd64 untuk php:8.2-fpm-alpine (PHP 8.2.36), diverifikasi dari
-# Docker Hub 2026-12-12. Update digest secara sadar, mis. dengan
-# `docker buildx imagetools inspect php:8.2-fpm-alpine`, lalu uji build.
+# linux/amd64 untuk php:8.5-fpm-alpine (PHP 8.5.13), diverifikasi dari
+# Docker Hub 2026-12-13. Update digest secara sadar, mis. dengan
+# `docker buildx imagetools inspect php:8.5-fpm-alpine`, lalu uji build.
 # Catatan: pin manifest amd64 berarti build di arsitektur lain (arm64)
 # akan gagal — ganti digest bila server pindah arsitektur.
-ARG PHP_IMAGE=php:8.2-fpm-alpine@sha256:da12602ae89059959313301c744e80603e80e9f6236b2bc3c22dd241a394b181
+ARG PHP_IMAGE=php:8.5-fpm-alpine@sha256:2ad0a33c2acba6bdb415c4fe8bd4d81f967a1dff1ab96ea1a42f7a8831e09941
 
 # ── Stage 1: compile ekstensi ─────────────────────────────────────────────
 # Compiler hanya hidup di stage ini; image runtime tidak membawanya.
