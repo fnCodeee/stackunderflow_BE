@@ -8,7 +8,8 @@ declare(strict_types=1);
  * MIGRATION RUNNER (audit P2 #26)
  *
  * Menjalankan file SQL di database/migrations/ yang belum
- * tercatat di tabel schema_migrations, urut nama file.
+ * tercatat di tabel schema_migrations, urut tanggal lalu nama file.
+ * Dependency khusus dalam tanggal yang sama diatur eksplisit di bawah.
  *
  * Cara pakai (dari root repo backend):
  *   php database/migrate.php            terapkan yang pending
@@ -36,7 +37,32 @@ $pdo->exec(
 );
 
 $files = glob(__DIR__ . '/migrations/*.sql') ?: [];
-sort($files);
+
+// Urutan dependency dalam tanggal yang sama. Migration OAuth mengubah
+// mcp_audit_logs, jadi tabel audit dari migration PAT harus dibuat dulu.
+// Urutan alfabet murni akan menjalankan OAuth sebelum PAT dan gagal di
+// database fresh.
+$dependencyOrder = [
+    '20261212_mcp_pat_audit.sql' => 0,
+    '20261212_mcp_oauth.sql' => 1,
+    '20261212_mcp_oauth_state_text.sql' => 2,
+    '20261212_mcp_write_idempotency.sql' => 3,
+    '20261213_mcp_security_p0.sql' => 4,
+];
+usort($files, static function (string $a, string $b) use ($dependencyOrder): int {
+    $aName = basename($a);
+    $bName = basename($b);
+    $dateCompare = strcmp(substr($aName, 0, 8), substr($bName, 0, 8));
+    if ($dateCompare !== 0) {
+        return $dateCompare;
+    }
+    $aPriority = $dependencyOrder[$aName] ?? PHP_INT_MAX;
+    $bPriority = $dependencyOrder[$bName] ?? PHP_INT_MAX;
+    if ($aPriority !== $bPriority) {
+        return $aPriority <=> $bPriority;
+    }
+    return strcmp($aName, $bName);
+});
 $applied = $pdo->query("SELECT filename FROM schema_migrations")
     ->fetchAll(PDO::FETCH_COLUMN);
 $mode = $argv[1] ?? 'apply';
