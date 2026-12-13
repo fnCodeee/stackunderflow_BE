@@ -14,11 +14,14 @@ declare(strict_types=1);
  * Credential mentah tidak pernah disimpan: code, token, client secret,
  * dan request_id consent hanya disimpan sebagai hash SHA-256.
  * Scope read, write, applicants sensitif, plus offline_access.
- * Least-privilege: metadata client atau authorize tanpa scope hanya
- * mendapat tiga scope read; write, applicants, dan offline_access
- * harus diminta client secara eksplisit lalu dicentang user di
- * consent. Token lama tidak otomatis mendapat scope baru; user harus
- * reconnect dan menyetujui consent baru.
+ * Least-privilege: metadata client tanpa scope terdaftar dengan semua
+ * scope yang didukung sebagai batas maksimum yang boleh diminta,
+ * karena client seperti Gemini register tanpa scope lalu meminta
+ * semuanya di authorize. Itu bukan pemberian akses: authorize tanpa
+ * scope hanya meminta tiga scope read, dan write, applicants, serta
+ * offline_access tetap harus dicentang user di consent. Token lama
+ * tidak otomatis mendapat scope baru; user harus reconnect dan
+ * menyetujui consent baru.
  *
  * Seam publiknya method per endpoint yang mengembalikan
  * {status, headers, body}; controller HTTP tinggal meneruskannya.
@@ -39,10 +42,11 @@ final class McpOAuthService
     ];
 
     /**
-     * Scope default least-privilege: hanya tiga scope read ini yang
-     * diberikan bila metadata client (DCR/CIMD) atau request authorize
-     * tidak menyebut scope. Write, applicants:read, dan offline_access
-     * tidak pernah jadi default.
+     * Scope default least-privilege untuk request authorize tanpa
+     * scope: hanya tiga scope read ini yang diminta. Metadata client
+     * tanpa scope berbeda: client terdaftar dengan semua scope yang
+     * didukung sebagai batas maksimum, lalu user memilih subsetnya
+     * di consent.
      */
     public const DEFAULT_SCOPES = [
         'profile:read', 'collab:read', 'tasks:read',
@@ -1294,10 +1298,13 @@ final class McpOAuthService
         $scopeInput = $input['scope'] ?? null;
         if ($scopeInput === null
             || (is_string($scopeInput) && trim($scopeInput) === '')) {
-            // Metadata tanpa scope terdaftar read-only saja. Client
-            // yang butuh write/applicants/offline harus menyebutnya
-            // di metadata, dan user tetap mencentangnya di consent.
-            $scopes = self::DEFAULT_SCOPES;
+            // Metadata tanpa scope: daftarkan semua scope yang
+            // didukung sebagai batas maksimum yang boleh diminta.
+            // Gemini register tanpa scope lalu meminta semuanya di
+            // authorize; mendaftarkannya read-only membuat authorize
+            // gagal invalid_scope sebelum consent tampil. Akses tetap
+            // ditentukan subset yang dicentang user di consent.
+            $scopes = self::SCOPES;
         } elseif (is_string($scopeInput)) {
             [$scopes, $scopeError] = self::parseScopes($scopeInput);
             if ($scopes === null || $scopes === []) {

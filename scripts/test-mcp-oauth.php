@@ -168,14 +168,15 @@ try {
     $clientId = (string) $reg['body']['client_id'];
     $createdClientIds[] = $clientId;
 
-    // DCR tanpa scope: terdaftar read-only saja, bukan semua scope.
+    // DCR tanpa scope (pola Gemini): terdaftar dengan semua scope
+    // yang didukung sebagai batas maksimum yang boleh diminta.
     $regNoScope = $oauth->registerClient([
         'redirect_uris' => ['https://app.example.com/callback'],
         'client_name' => 'No scope ' . $suffix,
         'token_endpoint_auth_method' => 'none',
     ]);
-    check('DCR tanpa scope default read-only', $regNoScope['status'] === 201
-        && ($regNoScope['body']['scope'] ?? '') === 'profile:read collab:read tasks:read');
+    check('DCR tanpa scope terdaftar semua scope didukung', $regNoScope['status'] === 201
+        && ($regNoScope['body']['scope'] ?? '') === $allScopes);
     $noScopeClientId = (string) ($regNoScope['body']['client_id'] ?? '');
     $createdClientIds[] = $noScopeClientId;
 
@@ -468,7 +469,8 @@ try {
     check('authorize tanpa scope tanpa irisan read ditolak invalid_scope',
         ($qWriteOnly['error'] ?? '') === 'invalid_scope');
 
-    // Client DCR tanpa scope tidak bisa meminta write secara eksplisit.
+    // Client DCR tanpa scope bisa meminta write di authorize; user
+    // tetap menentukan subsetnya di consent.
     [, $challengeNoScopeWrite] = pkcePair();
     $authNoScopeWrite = $oauth->authorize(array_merge($baseParams, [
         'client_id' => $noScopeClientId,
@@ -477,8 +479,10 @@ try {
         'code_challenge' => $challengeNoScopeWrite,
     ]));
     [, $qNoScopeWrite] = locationQuery($authNoScopeWrite);
-    check('client default read-only tidak bisa minta write',
-        ($qNoScopeWrite['error'] ?? '') === 'invalid_scope');
+    check('client DCR tanpa scope bisa minta write ke consent',
+        $authNoScopeWrite['status'] === 302
+        && isset($qNoScopeWrite['request_id'])
+        && !isset($qNoScopeWrite['error']));
 
     // Approve tanpa scope eksplisit tidak memberi apa pun dan request
     // tetap pending sampai user memilih subset yang sah.
@@ -630,7 +634,7 @@ try {
     ]);
     [, $challenge9] = pkcePair();
     // Dokumen CIMD di atas tidak menyebut scope, jadi client ini
-    // terdaftar read-only saja.
+    // terdaftar dengan semua scope didukung sebagai batas maksimum.
     $cimdParams = [
         'response_type' => 'code',
         'client_id' => $cimdId,
@@ -649,16 +653,19 @@ try {
         'redirect_uri' => 'http://127.0.0.1:1234/callback',
     ]));
     check('CIMD cache dipakai, fetch tidak diulang', $res['status'] === 302 && $fetchCalls === 1);
-    // Cache read-only tidak boleh memicu fetch ulang hanya karena
-    // scope-nya bukan semua scope server, dan write tetap ditolak.
+    // Cache client tanpa scope metadata sudah mencakup semua scope
+    // server, jadi authorize write tidak memicu fetch ulang dan
+    // diteruskan ke consent.
     [, $challengeCimdWrite] = pkcePair();
     $res = $cimdOauth->authorize(array_merge($cimdParams, [
         'scope' => 'profile:read tasks:write offline_access',
         'code_challenge' => $challengeCimdWrite,
     ]));
     [, $qCimdWrite] = locationQuery($res);
-    check('CIMD tanpa scope metadata tidak bisa minta write', $fetchCalls === 1
-        && ($qCimdWrite['error'] ?? '') === 'invalid_scope');
+    check('CIMD tanpa scope metadata bisa minta write ke consent', $fetchCalls === 1
+        && $res['status'] === 302
+        && isset($qCimdWrite['request_id'])
+        && !isset($qCimdWrite['error']));
     $cimdNoScopeParams = $cimdParams;
     unset($cimdNoScopeParams['scope']);
     [, $challengeCimdDefault] = pkcePair();
