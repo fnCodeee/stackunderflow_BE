@@ -43,6 +43,11 @@ class SearchController
                  FROM users u
                  LEFT JOIN profiles p ON p.user_id = u.id
                  WHERE u.account_status = 'active'
+                   AND u.username NOT IN ('underflow-admin', 'ai-moderator')
+                   AND u.id NOT IN (
+                       '00000000-0000-4000-8000-0000000000a1',
+                       '00000000-0000-4000-8000-0000000000ad'
+                   )
                    AND (u.username LIKE ? OR p.full_name LIKE ?)
                  ORDER BY u.username ASC
                  LIMIT 5"

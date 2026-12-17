@@ -58,6 +58,18 @@ final class SkillGuard
         'ass', 'sex', 'jav', 'judi', 'slot', 'slots', 'bet', 'zeus', 'toto',
     ];
 
+    /**
+     * Nama resmi tim Underflow. Hanya backend yang boleh menempelkan
+     * tag ini; user tidak bisa membuatnya sendiri lewat web, API,
+     * atau MCP. Dicek per kata/frasa ternormalisasi, bukan substring,
+     * supaya nama sah seperti "Database Administration" tetap lolos.
+     */
+    private const BLOCK_RESERVED = [
+        'admin', 'administrator', 'super admin', 'moderator', 'monitor',
+        'founder', 'co founder', 'cofounder', 'official', 'staff', 'owner',
+        'underflow team', 'underflow admin', 'ai moderator',
+    ];
+
     /** Kata yang juga dicek lewat kerangka konsonan (anti samaran vokal). */
     private const BLOCK_MASKED = [
         'kontol', 'memek', 'ngentot', 'anjing', 'bangsat', 'fuck',
@@ -97,6 +109,14 @@ final class SkillGuard
 
     private static function isBlocked(string $name): bool
     {
+        $normalized = implode(' ', self::tokens($name));
+        foreach (self::BLOCK_RESERVED as $reserved) {
+            if ($normalized === $reserved
+                || str_starts_with($normalized, $reserved . ' ')
+                || str_ends_with($normalized, ' ' . $reserved)) {
+                return true;
+            }
+        }
         $squashed = self::squash($name);
         foreach (self::BLOCK_SUBSTRING as $bad) {
             if (str_contains($squashed, $bad)) {

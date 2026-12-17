@@ -82,10 +82,13 @@ class UserSkillModel
             return false;
         }
 
-        // 2. Validasi keberadaan skill
-        $skillStmt = $pdo->prepare("SELECT 1 FROM skills WHERE id = :skill_id LIMIT 1");
+        // 2. Validasi keberadaan skill. Tag resmi (scope official)
+        // hanya ditempelkan backend lewat migration, tidak pernah
+        // lewat jalur user ini.
+        $skillStmt = $pdo->prepare("SELECT scope FROM skills WHERE id = :skill_id LIMIT 1");
         $skillStmt->execute([':skill_id' => $skillId]);
-        if (!$skillStmt->fetch()) {
+        $skill = $skillStmt->fetch();
+        if (!$skill || $skill['scope'] === 'official') {
             return false;
         }
 
@@ -143,12 +146,29 @@ class UserSkillModel
     {
         $pdo = getDB();
 
-        // 1. Hapus relasi lama
-        $deleteStmt = $pdo->prepare("DELETE FROM user_skill WHERE user_id = :user_id");
+        // 1. Hapus relasi lama, kecuali tag resmi tim: tag Founder,
+        // Co-founder, Admin, dan Monitor ditempelkan backend dan
+        // tidak ikut terhapus saat user menyimpan profile.
+        $deleteStmt = $pdo->prepare(
+            "DELETE us FROM user_skill us
+             JOIN skills s ON s.id = us.skill_id
+             WHERE us.user_id = :user_id AND s.scope <> 'official'"
+        );
         $deleteStmt->execute([':user_id' => $userId]);
 
-        // 2. Filter unique skillIds untuk mencegah duplikasi
+        // 2. Filter unique skillIds untuk mencegah duplikasi, dan buang
+        // tag resmi dari daftar kiriman: user tidak bisa menempelkan
+        // tag resmi ke dirinya sendiri.
         $uniqueSkillIds = array_values(array_unique(array_filter($skillIds, fn($id) => is_string($id) && trim($id) !== '')));
+        if (!empty($uniqueSkillIds)) {
+            $placeholders = implode(',', array_fill(0, count($uniqueSkillIds), '?'));
+            $officialStmt = $pdo->prepare(
+                "SELECT id FROM skills WHERE scope = 'official' AND id IN ($placeholders)"
+            );
+            $officialStmt->execute($uniqueSkillIds);
+            $officialIds = array_map('strval', $officialStmt->fetchAll(PDO::FETCH_COLUMN));
+            $uniqueSkillIds = array_values(array_diff($uniqueSkillIds, $officialIds));
+        }
 
         if (!empty($uniqueSkillIds)) {
             $insertStmt = $pdo->prepare(

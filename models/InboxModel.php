@@ -472,9 +472,54 @@ class InboxModel
 
         $stmt = $pdo->prepare($sql);
         $stmt->execute($params);
+        $rows = $stmt->fetchAll(PDO::FETCH_ASSOC);
+
+        // Satu thread hanya menautkan satu application_id, padahal dua
+        // orang bisa saling apply ke project masing-masing. Ambil semua
+        // application antara saya dan lawan bicara tiap thread supaya
+        // tiap application dapat card-nya sendiri, termasuk tombol
+        // Accept/Decline di sisi owner.
+        $applicationsByOther = [];
+        if ($rows !== []) {
+            $appStmt = $pdo->prepare(
+                "SELECT a.id, a.status, a.user_id AS applicant_id,
+                        a.collab_id, a.created_at,
+                        col.title, col.description, col.due_date,
+                        col.required_member, col.user_id AS owner_id,
+                        (SELECT COUNT(*) FROM user_collaboration uc
+                          WHERE uc.collaboration_id = col.id) AS slots_filled
+                 FROM collaboration_applications a
+                 JOIN collaborations col ON col.id = a.collab_id
+                 WHERE (a.user_id = :me_applicant AND col.user_id <> :me_owner)
+                    OR (col.user_id = :me_owner2 AND a.user_id <> :me_applicant2)
+                 ORDER BY a.created_at ASC, a.id ASC"
+            );
+            $appStmt->execute([
+                ':me_applicant' => $userId,
+                ':me_owner' => $userId,
+                ':me_owner2' => $userId,
+                ':me_applicant2' => $userId,
+            ]);
+            foreach ($appStmt->fetchAll(PDO::FETCH_ASSOC) as $app) {
+                $outgoing = (string) $app['applicant_id'] === $userId;
+                $otherId = $outgoing ? (string) $app['owner_id'] : (string) $app['applicant_id'];
+                $description = (string) ($app['description'] ?? '');
+                $applicationsByOther[$otherId][] = [
+                    'id' => $app['id'],
+                    'collab_id' => $app['collab_id'],
+                    'status' => self::mapStatus((string) $app['status']),
+                    'direction' => $outgoing ? 'outgoing' : 'incoming',
+                    'project_title' => $app['title'] ?? '',
+                    'project_meta' => mb_substr(strtok($description, "\n") ?: '', 0, 80),
+                    'due_date' => $app['due_date'],
+                    'slots_filled' => (int) ($app['slots_filled'] ?? 0),
+                    'slots_total' => (int) ($app['required_member'] ?? 0),
+                ];
+            }
+        }
 
         $result = [];
-        foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $row) {
+        foreach ($rows as $row) {
             $application = null;
             if ($row['app_id'] !== null) {
                 $description = (string) ($row['col_description'] ?? '');
@@ -510,6 +555,7 @@ class InboxModel
                 'marked_unread' => (bool) $row['marked_unread'],
                 'updated_at' => $row['updated_at'],
                 'application' => $application,
+                'applications' => $applicationsByOther[(string) $row['other_id']] ?? [],
                 'kind' => $row['kind'] ?? 'direct',
             ];
         }

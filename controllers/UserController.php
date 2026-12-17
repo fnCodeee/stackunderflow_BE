@@ -34,7 +34,7 @@ class UserController
             }
 
             $user = UserModel::findById($id);
-            if (!$user) {
+            if (!$user || self::isSystemAccount($user)) {
                 Response::json(null, 404, 'User not found', false);
             }
 
@@ -81,6 +81,16 @@ class UserController
      * aktivitas kolaborasi; postingan dan komentar tidak dihitung).
      * Soft-deleted content never counts.
      */
+    /** Akun sistem fungsional, bukan orang publik. */
+    private static function isSystemAccount(array $user): bool
+    {
+        return in_array($user['username'] ?? '', ['underflow-admin', 'ai-moderator'], true)
+            || in_array($user['id'] ?? '', [
+                '00000000-0000-4000-8000-0000000000a1',
+                '00000000-0000-4000-8000-0000000000ad',
+            ], true);
+    }
+
     /** "https://www.github.com/user/" -> "github.com/user" for rail labels. */
     private static function compactUrl(string $url): string
     {
@@ -104,7 +114,8 @@ class UserController
                     Response::json(null, 401, 'Unauthorized', false);
                 }
             }
-            if ($id === '' || !UserModel::findById($id)) {
+            $activityUser = $id === '' ? null : UserModel::findById($id);
+            if (!$activityUser || self::isSystemAccount($activityUser)) {
                 Response::json(null, 404, 'User not found', false);
             }
 

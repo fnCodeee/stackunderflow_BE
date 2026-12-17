@@ -165,8 +165,8 @@ class SkillController
                 Response::json(null, 404, 'Skill tidak ditemukan!', false);
             }
 
-            // 2. Skill system tidak boleh dihapus
-            if ($skill['scope'] === 'system') {
+            // 2. Skill system dan tag resmi tidak boleh dihapus
+            if ($skill['scope'] === 'system' || $skill['scope'] === 'official') {
                 Response::json(null, 403, 'Skill system tidak dapat dihapus', false);
             }
 

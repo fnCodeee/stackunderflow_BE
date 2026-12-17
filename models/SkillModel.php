@@ -224,6 +224,9 @@ class SkillModel
         }
 
         foreach ($rows as $row) {
+            if ($row['scope'] === 'official') {
+                return 'Tag resmi tim tidak dapat dipakai sebagai skill kolaborasi';
+            }
             if ($row['scope'] === 'private') {
                 if (($row['created_by'] ?? null) !== $userId) {
                     return 'Private skill hanya dapat digunakan oleh pemiliknya';
